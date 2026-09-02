@@ -5,3 +5,4 @@ __pycache__/
 artifacts/*.pkl
 logs/
 .env
+data/raw/creditcard.csv
