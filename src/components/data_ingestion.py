@@ -18,7 +18,7 @@ def load_raw_data(path: str) -> pd.DataFrame:
         )
         return df
     except Exception as e:
-        logging.error("Error occurred during data ingestion")
+        logging.error(f"Error occurred during data ingestion: {e}")
         raise CustomException(e, sys)
 
 if __name__ == "__main__":
