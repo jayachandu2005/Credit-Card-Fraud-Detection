@@ -2,7 +2,13 @@ venv/
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
-artifacts/*.pkl
+
+# Generated artifacts
+artifacts/
+
+# Dataset files
+data/
+
+# Logs and environment
 logs/
 .env
-data/raw/creditcard.csv
