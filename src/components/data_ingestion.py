@@ -3,7 +3,7 @@ import os
 import sys
 import pandas as pd
 
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedGroupKFold
 
 from src.logger import logging
 from src.exception import CustomException
@@ -19,52 +19,81 @@ class DataIngestion:
     def initiate_data_ingestion(self):
 
         try:
-            logging.info("Starting data ingestion")
+            logging.info("Starting duplicate-safe data ingestion")
 
-            # Load dataset
+            # Load original dataset without modifying it
             df = pd.read_csv("data/creditcard.csv")
 
-            logging.info(f"Dataset shape: {df.shape}")
+            logging.info(f"Original dataset shape: {df.shape}")
 
-            # Validate target column
             if "Class" not in df.columns:
                 raise ValueError("Target column 'Class' not found")
 
-            # Handle missing values in target
-            df = df.dropna(subset=["Class"])
+            # Remove rows with missing target values only
+            df = df.dropna(subset=["Class"]).reset_index(drop=True)
 
-            # Save raw dataset
+            if df.empty:
+                raise ValueError("Dataset is empty after target validation")
+
+            if df["Class"].nunique() != 2:
+                raise ValueError("Class column must contain two classes")
+
             os.makedirs("artifacts", exist_ok=True)
 
-            df.to_csv(
-                self.raw_data_path,
+            # Preserve the complete cleaned dataset
+            df.to_csv(self.raw_data_path, index=False)
+
+            # Separate features and target
+            X = df.drop(columns=["Class"])
+            y = df["Class"]
+
+            # Identical feature rows receive the same group identifier
+            groups = pd.util.hash_pandas_object(
+                X,
                 index=False
+            ).to_numpy()
+
+            # Keep identical transactions in the same partition
+            splitter = StratifiedGroupKFold(
+                n_splits=5,
+                shuffle=True,
+                random_state=42
             )
 
-            logging.info("Raw dataset saved successfully")
-
-            # Split features and target for stratification
-            train_set, test_set = train_test_split(
-                df,
-                test_size=0.2,
-                random_state=42,
-                stratify=df["Class"]
+            train_idx, test_idx = next(
+                splitter.split(X, y, groups=groups)
             )
 
-            # Save train and test datasets
-            train_set.to_csv(
-                self.train_data_path,
-                index=False
-            )
+            train_set = df.iloc[train_idx].copy()
+            test_set = df.iloc[test_idx].copy()
 
-            test_set.to_csv(
-                self.test_data_path,
-                index=False
-            )
+            # Verify no duplicate feature groups cross partitions
+            train_groups = set(groups[train_idx])
+            test_groups = set(groups[test_idx])
 
-            logging.info("Train and test datasets saved successfully")
+            overlap = train_groups.intersection(test_groups)
+
+            if overlap:
+                raise ValueError(
+                    "Duplicate leakage detected between train and test"
+                )
+
+            # Save the new split
+            train_set.to_csv(self.train_data_path, index=False)
+            test_set.to_csv(self.test_data_path, index=False)
+
+            logging.info("Duplicate-safe split completed")
             logging.info(f"Training shape: {train_set.shape}")
             logging.info(f"Testing shape: {test_set.shape}")
+            logging.info(f"Training fraud count: {int(train_set['Class'].sum())}")
+            logging.info(f"Testing fraud count: {int(test_set['Class'].sum())}")
+
+            print("\nDuplicate-safe data ingestion completed!")
+            print("Training shape:", train_set.shape)
+            print("Testing shape:", test_set.shape)
+            print("Training fraud records:", int(train_set["Class"].sum()))
+            print("Testing fraud records:", int(test_set["Class"].sum()))
+            print("Duplicate group overlap:", len(overlap))
 
             return self.train_data_path, self.test_data_path
 
@@ -79,6 +108,5 @@ if __name__ == "__main__":
 
     train_path, test_path = ingestion.initiate_data_ingestion()
 
-    print("Data ingestion completed successfully!")
-    print("Training dataset:", train_path)
+    print("\nTraining dataset:", train_path)
     print("Testing dataset:", test_path)

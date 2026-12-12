@@ -46,3 +46,6 @@ backend/storage/models/*
 backend/storage/*.db
 backend/storage/*.sqlite
 backend/storage/*.sqlite3
+
+# Local ML pipeline backups
+ml_pipeline_backup/
