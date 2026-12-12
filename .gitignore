@@ -12,3 +12,37 @@ data/
 # Logs and environment
 logs/
 .env
+
+# Private credentials
+.streamlit/secrets.toml
+.env
+.env.*
+!.env.example
+
+
+
+# FraudShield AI backend virtual environment
+backend/.venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Backend runtime files
+backend/storage/uploads/*
+backend/storage/reports/*
+backend/storage/models/*
+!backend/storage/uploads/.gitkeep
+!backend/storage/reports/.gitkeep
+!backend/storage/models/.gitkeep
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Local backend databases
+backend/storage/*.db
+backend/storage/*.sqlite
+backend/storage/*.sqlite3
