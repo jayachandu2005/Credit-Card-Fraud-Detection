@@ -4,6 +4,7 @@ import os
 import sys
 import pickle
 import pandas as pd
+import joblib
 
 from src.logger import logging
 from src.exception import CustomException
@@ -33,8 +34,7 @@ class PredictionPipeline:
                 preprocessor = pickle.load(file)
 
             # Load trained model
-            with open(self.model_path, "rb") as file:
-                model = pickle.load(file)
+            model = joblib.load(self.model_path)
 
             # Transform new input using fitted preprocessor
             transformed_data = preprocessor.transform(input_data)
