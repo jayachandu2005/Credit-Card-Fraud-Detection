@@ -1,4 +1,7 @@
+
 from uuid import uuid4
+import shutil
+
 import pytest
 from sqlalchemy.exc import IntegrityError
 
@@ -7,21 +10,29 @@ from backend.app.database.extensions import db
 from backend.app.models import User, Dataset, Prediction
 
 
+TRIAL_DATABASE = (
+    "backend/storage/fraudshield_auth_trial.db"
+)
+
+
 @pytest.fixture
-def migrated_app():
+def migrated_app(tmp_path):
+    test_database = tmp_path / "migration_test.db"
+
+    shutil.copy2(TRIAL_DATABASE, test_database)
+
+    database_uri = f"sqlite:///{test_database.as_posix()}"
+
     app = create_app({
         "TESTING": True,
-        "SQLALCHEMY_DATABASE_URI": (
-            "sqlite:///D:/credit-card-fraud-detection/"
-            "credit-card-fraud-detection/backend/storage/"
-            "fraudshield_migration_test.db"
-        ),
+        "SQLALCHEMY_DATABASE_URI": database_uri,
     })
 
     with app.app_context():
         yield app
         db.session.rollback()
         db.session.remove()
+        db.engine.dispose()
 
 
 def create_records():
@@ -30,7 +41,7 @@ def create_records():
     user = User(
         email=f"migration-{unique_id}@example.com",
         full_name="Migration Test",
-        role="analyst",
+        role="user",
     )
     user.set_password("MigrationTest@2026")
 
@@ -48,8 +59,6 @@ def create_records():
         status="ready",
         dataset_type="general",
     )
-
-    # Keep the remaining prediction creation and commit code unchanged.
 
     db.session.add(dataset)
     db.session.flush()

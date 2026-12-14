@@ -1,3 +1,4 @@
+
 from datetime import datetime, timezone
 
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -30,7 +31,7 @@ class User(db.Model):
     role = db.Column(
         db.String(30),
         nullable=False,
-        default="analyst",
+        default="user",
     )
 
     is_active = db.Column(
@@ -52,7 +53,6 @@ class User(db.Model):
         onupdate=lambda: datetime.now(timezone.utc),
     )
 
-    # Relationships
     datasets = db.relationship(
         "Dataset",
         back_populates="owner",
@@ -69,7 +69,7 @@ class User(db.Model):
 
     __table_args__ = (
         db.CheckConstraint(
-            "role IN ('admin', 'analyst', 'student')",
+            "role IN ('admin', 'user')",
             name="ck_users_valid_role",
         ),
     )
@@ -81,7 +81,7 @@ class User(db.Model):
         self.password_hash = generate_password_hash(password)
 
     def check_password(self, password):
-        if not self.password_hash:
+        if not self.password_hash or not isinstance(password, str):
             return False
 
         return check_password_hash(self.password_hash, password)

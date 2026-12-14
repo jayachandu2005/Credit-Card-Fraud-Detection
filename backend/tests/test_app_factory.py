@@ -43,3 +43,15 @@ def test_frontend_cors_origin():
     assert response.headers.get(
         "Access-Control-Allow-Origin"
     ) == "http://localhost:5173"
+
+
+def test_app_logger_uses_configured_log_level():
+    import logging
+
+    app = create_app({"TESTING": True})
+
+    expected_level = logging.getLevelName(
+        app.config["LOG_LEVEL"]
+    )
+
+    assert app.logger.level == expected_level

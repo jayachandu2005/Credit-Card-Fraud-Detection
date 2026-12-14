@@ -49,3 +49,9 @@ backend/storage/*.sqlite3
 
 # Local ML pipeline backups
 ml_pipeline_backup/
+
+# Flask local instance data
+instance/
+
+# Temporary local backup files
+artifacts_empty_file_backup

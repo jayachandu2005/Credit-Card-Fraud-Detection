@@ -1,3 +1,4 @@
+
 import pytest
 
 from backend.app import create_app
@@ -22,9 +23,8 @@ def app():
 def test_user_creation(app):
     with app.app_context():
         user = User(
-            email="analyst@example.com",
-            full_name="Test Analyst",
-            role="analyst",
+            email="user@example.com",
+            full_name="Test User",
         )
         user.set_password("StrongPassword123!")
 
@@ -34,8 +34,40 @@ def test_user_creation(app):
         saved_user = db.session.get(User, user.id)
 
         assert saved_user is not None
-        assert saved_user.email == "analyst@example.com"
-        assert saved_user.role == "analyst"
+        assert saved_user.email == "user@example.com"
+        assert saved_user.role == "user"
+
+
+def test_admin_creation(app):
+    with app.app_context():
+        admin = User(
+            email="admin@example.com",
+            full_name="Test Admin",
+            role="admin",
+        )
+        admin.set_password("StrongPassword123!")
+
+        db.session.add(admin)
+        db.session.commit()
+
+        assert db.session.get(User, admin.id).role == "admin"
+
+
+def test_invalid_role_rejected(app):
+    with app.app_context():
+        user = User(
+            email="invalid@example.com",
+            full_name="Invalid Role",
+            role="recruiter",
+        )
+        user.set_password("StrongPassword123!")
+
+        db.session.add(user)
+
+        with pytest.raises(Exception):
+            db.session.commit()
+
+        db.session.rollback()
 
 
 def test_password_is_hashed(app):
@@ -67,7 +99,6 @@ def test_user_serialization_excludes_password(app):
         user = User(
             email="safe@example.com",
             full_name="Safe User",
-            role="student",
         )
         user.set_password("StrongPassword123!")
 
@@ -79,6 +110,7 @@ def test_user_serialization_excludes_password(app):
         assert "password_hash" not in data
         assert "password" not in data
         assert data["email"] == "safe@example.com"
+        assert data["role"] == "user"
 
 
 def test_duplicate_email_rejected(app):
