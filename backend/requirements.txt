@@ -37,3 +37,5 @@ waitress>=3.0,<4.0
 
 # Linux production server
 gunicorn>=23.0,<24.0
+
+kaggle>=1.8.0

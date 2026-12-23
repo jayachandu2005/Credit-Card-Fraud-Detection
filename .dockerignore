@@ -27,3 +27,11 @@ artifacts/train.csv
 artifacts/test.csv
 reports
 instance
+
+# Private Kaggle credentials and dataset
+**/kaggle.json
+kaggle.json
+data/creditcard.csv
+
+# Streamlit secrets
+.streamlit/secrets.toml
