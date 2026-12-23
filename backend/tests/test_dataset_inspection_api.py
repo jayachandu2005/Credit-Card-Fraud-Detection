@@ -1,146 +1,80 @@
-
-import io
+import secrets
+from pathlib import Path
 
 import pytest
 
 from backend.app import create_app
-from backend.app.database.extensions import db
-from backend.app.models import User, Dataset
+from backend.tests.workspace_helpers import upload_csv
 
 
 @pytest.fixture
-def app(tmp_path):
-    test_app = create_app({
+def client(tmp_path):
+    return create_app({
         "TESTING": True,
-        "SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:",
-        "JWT_SECRET_KEY": "test-only-jwt-secret-key-at-least-32-bytes",
-        "SECRET_KEY": "test-only-secret",
-        "UPLOAD_FOLDER": str(tmp_path),
-    })
-
-    with test_app.app_context():
-        db.create_all()
-        yield test_app
-        db.session.remove()
-        db.drop_all()
+        "UPLOAD_FOLDER": str(tmp_path / "not-used"),
+    }).test_client()
 
 
-@pytest.fixture
-def client(app):
-    return app.test_client()
+def workspace_headers(key=None):
+    return {"X-Workspace-Key": key or secrets.token_hex(32)}
 
 
-def create_user(client, email):
-    client.post(
-        "/api/v1/auth/register",
-        json={
-            "email": email,
-            "full_name": "Dataset Test User",
-            "password": "StrongPassword123!",
-        },
-    )
-
-    response = client.post(
-        "/api/v1/auth/login",
-        json={
-            "email": email,
-            "password": "StrongPassword123!",
-        },
-    )
-
-    return response.get_json()["access_token"]
-
-
-def upload_dataset(client, token, filename="data.csv"):
-    return client.post(
-        "/api/v1/datasets/upload",
-        headers={"Authorization": f"Bearer {token}"},
-        data={
-            "file": (
-                io.BytesIO(b"Time,Amount,Class\n1,100,0\n2,200,1\n"),
-                filename,
-            ),
-        },
-        content_type="multipart/form-data",
-    )
-
-
-def test_inspect_own_dataset(client):
-    token = create_user(client, "owner@example.test")
-
-    upload_response = upload_dataset(client, token)
-    assert upload_response.status_code == 201
-
-    dataset_id = upload_response.get_json()["dataset"]["id"]
+def test_inspect_own_temporary_dataset(client):
+    headers = workspace_headers()
+    upload = upload_csv(client, headers, filename="data.csv")
+    assert upload.status_code == 201
+    dataset_id = upload.get_json()["dataset"]["id"]
 
     response = client.get(
         f"/api/v1/datasets/{dataset_id}",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=headers,
     )
 
     assert response.status_code == 200
-
-    data = response.get_json()
-
-    assert data["success"] is True
-    assert data["dataset"]["original_filename"] == "data.csv"
-    assert data["dataset"]["row_count"] == 2
-    assert data["dataset"]["column_count"] == 3
-    assert "stored_filename" not in data["dataset"]
+    dataset = response.get_json()["dataset"]
+    assert dataset["original_filename"] == "data.csv"
+    assert dataset["row_count"] == 3
+    assert dataset["column_count"] == 3
+    assert "stored_filename" not in dataset
+    assert "owner_id" not in dataset
 
 
-def test_inspection_requires_authentication(client):
+def test_inspection_requires_a_workspace_key(client):
     response = client.get("/api/v1/datasets/1")
 
-    assert response.status_code == 401
+    assert response.status_code == 400
 
 
-def test_user_cannot_inspect_another_users_dataset(client):
-    owner_token = create_user(client, "owner@example.test")
-    other_token = create_user(client, "other@example.test")
-
-    upload_response = upload_dataset(client, owner_token)
-    dataset_id = upload_response.get_json()["dataset"]["id"]
+def test_another_workspace_cannot_inspect_dataset(client):
+    upload = upload_csv(client, workspace_headers())
+    dataset_id = upload.get_json()["dataset"]["id"]
 
     response = client.get(
         f"/api/v1/datasets/{dataset_id}",
-        headers={"Authorization": f"Bearer {other_token}"},
+        headers=workspace_headers(),
     )
 
     assert response.status_code == 404
 
 
 def test_inspection_returns_404_for_missing_dataset(client):
-    token = create_user(client, "missing@example.test")
-
     response = client.get(
         "/api/v1/datasets/99999",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=workspace_headers(),
     )
 
     assert response.status_code == 404
 
 
-def test_inspection_returns_404_when_stored_file_missing(
-    client,
-    app,
-    token=None,
-):
-    token = create_user(client, "missingfile@example.test")
-
-    upload_response = upload_dataset(client, token)
-    dataset_id = upload_response.get_json()["dataset"]["id"]
-
-    with app.app_context():
-        dataset = db.session.get(Dataset, dataset_id)
-
-        from pathlib import Path
-        stored_path = Path(app.config["UPLOAD_FOLDER"]) / dataset.stored_filename
-        stored_path.unlink()
+def test_inspection_does_not_depend_on_a_saved_csv(client):
+    headers = workspace_headers()
+    upload = upload_csv(client, headers)
+    dataset_id = upload.get_json()["dataset"]["id"]
 
     response = client.get(
         f"/api/v1/datasets/{dataset_id}",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=headers,
     )
 
-    assert response.status_code == 404
+    assert response.status_code == 200
+    assert not Path(client.application.config["UPLOAD_FOLDER"]).exists()

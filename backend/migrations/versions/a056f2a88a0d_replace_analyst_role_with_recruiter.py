@@ -24,6 +24,36 @@ def _replace_role_constraint(allowed_roles):
 
 
 def upgrade():
+    bind = op.get_bind()
+
+    if bind.dialect.name == "postgresql":
+        op.drop_constraint(
+            "ck_users_valid_role",
+            "users",
+            type_="check",
+        )
+        op.create_check_constraint(
+            "ck_users_valid_role",
+            "users",
+            "role IN ('admin', 'analyst', 'user')",
+        )
+        op.execute(
+            sa.text(
+                "UPDATE users SET role = 'user' WHERE role = 'analyst'"
+            )
+        )
+        op.drop_constraint(
+            "ck_users_valid_role",
+            "users",
+            type_="check",
+        )
+        op.create_check_constraint(
+            "ck_users_valid_role",
+            "users",
+            "role IN ('admin', 'user')",
+        )
+        return
+
     # Temporarily allow old and new roles.
     _replace_role_constraint("'admin', 'analyst', 'user'")
 

@@ -1,3 +1,4 @@
+from io import BytesIO
 from pathlib import Path
 import uuid
 
@@ -41,6 +42,23 @@ class AutoMLTrainingService:
 
     @staticmethod
     def _load_dataset(file_path):
+        if isinstance(file_path, pd.DataFrame):
+            dataframe = file_path.copy()
+            if dataframe.empty:
+                raise ValueError("Dataset contains no data rows.")
+            if not dataframe.columns.is_unique:
+                raise ValueError("Dataset contains duplicate columns.")
+            if any(
+                not isinstance(column, str) or not column.strip()
+                for column in dataframe.columns
+            ):
+                raise ValueError("Dataset contains invalid column names.")
+            if len(dataframe) > AutoMLTrainingService.MAX_ROWS:
+                raise ValueError(
+                    "Dataset exceeds the 50,000-row training limit."
+                )
+            return dataframe
+
         path = Path(file_path)
 
         if not path.is_file():
@@ -323,8 +341,9 @@ class AutoMLTrainingService:
         file_path,
         target_column,
         task_type,
-        owner_id,
-        dataset_id,
+        owner_id=None,
+        dataset_id=None,
+        persist_artifact=True,
     ):
         """Train candidates, select on validation data and evaluate on test data."""
 
@@ -427,26 +446,29 @@ class AutoMLTrainingService:
         # Refit the selected pipeline on all available rows.
         best_model.fit(features, target)
 
-        # Use Flask's active model directory during API requests.
-        # Fall back to the project configuration for standalone usage.
-        if has_app_context():
-            model_folder = Path(
-                current_app.config["MODEL_FOLDER"]
+        artifact_filename = None
+        artifact_bytes = None
+        if persist_artifact:
+            if owner_id is None or dataset_id is None:
+                raise ValueError(
+                    "Persistent model artifacts require owner and dataset identifiers."
+                )
+            if has_app_context():
+                model_folder = Path(current_app.config["MODEL_FOLDER"])
+            else:
+                model_folder = Path(Config.MODEL_FOLDER)
+
+            model_folder.mkdir(parents=True, exist_ok=True)
+            artifact_filename = (
+                f"automl_user_{int(owner_id)}_"
+                f"dataset_{int(dataset_id)}_"
+                f"{uuid.uuid4().hex}.joblib"
             )
+            joblib.dump(best_model, model_folder / artifact_filename)
         else:
-            model_folder = Path(Config.MODEL_FOLDER)
-
-        model_folder.mkdir(parents=True, exist_ok=True)
-
-        artifact_filename = (
-            f"automl_user_{int(owner_id)}_"
-            f"dataset_{int(dataset_id)}_"
-            f"{uuid.uuid4().hex}.joblib"
-        )
-
-        artifact_path = model_folder / artifact_filename
-
-        joblib.dump(best_model, artifact_path)
+            artifact_buffer = BytesIO()
+            joblib.dump(best_model, artifact_buffer)
+            artifact_bytes = artifact_buffer.getvalue()
 
         return {
             "model_name": best_name,
@@ -454,6 +476,7 @@ class AutoMLTrainingService:
             "task_type": task_type,
             "target_column": target_column,
             "artifact_filename": artifact_filename,
+            "artifact_bytes": artifact_bytes,
             "metrics": metrics,
             "comparison": results,
             "training_rows": int(len(X_train)),

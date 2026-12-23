@@ -1,8 +1,11 @@
 
 import os
 import sys
-import pickle
+import joblib
 import numpy as np
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.impute import SimpleImputer
 
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
@@ -130,9 +133,15 @@ class ModelTrainer:
 
             # Save final trained model
             os.makedirs("artifacts", exist_ok=True)
-
-            with open(self.model_path, "wb") as file:
-                pickle.dump(best_model, file)
+            saved_pipeline = Pipeline([
+                ("preprocessor", Pipeline([
+                    ("imputer", SimpleImputer(strategy="median")),
+                    ("scaler", StandardScaler()),
+                ])),
+                ("model", best_model),
+            ])
+            saved_pipeline.fit(X_train, y_train)
+            joblib.dump(saved_pipeline, self.model_path)
 
             print("\nBest Model:", best_model_name)
             print("\nFinal Test Results:")

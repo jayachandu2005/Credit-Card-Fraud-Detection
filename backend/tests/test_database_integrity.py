@@ -1,113 +1,98 @@
+import io
+import secrets
 
 import pytest
-from sqlalchemy.exc import IntegrityError
 
 from backend.app import create_app
 from backend.app.database.extensions import db
-from backend.app.models import User, Dataset, Prediction
+from backend.app.models import Dataset, Prediction
 
 
 @pytest.fixture
 def app():
-    test_app = create_app({
+    app = create_app({
         "TESTING": True,
         "SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:",
     })
-
-    with test_app.app_context():
+    with app.app_context():
         db.create_all()
-        yield test_app
+        yield app
         db.session.remove()
         db.drop_all()
 
 
-@pytest.fixture
-def records(app):
+def _upload_headers():
+    return {"X-Workspace-Key": secrets.token_hex(32)}
+
+
+def test_dataset_upload_is_not_written_to_the_database(app):
+    client = app.test_client()
+    response = client.post(
+        "/api/v1/datasets/upload",
+        headers=_upload_headers(),
+        data={
+            "file": (
+                io.BytesIO(b"Amount,Class\n10,0\n20,1\n"),
+                "temporary.csv",
+            ),
+        },
+        content_type="multipart/form-data",
+    )
+
+    assert response.status_code == 201
     with app.app_context():
-        user = User(
-            email="integrity@example.com",
-            full_name="Integrity Test User",
-        )
-        user.set_password("StrongPassword123!")
-
-        db.session.add(user)
-        db.session.flush()
-
-        dataset = Dataset(
-            owner_id=user.id,
-            original_filename="integrity.csv",
-            stored_filename="integrity-test.csv",
-            file_size_bytes=1024,
-        )
-
-        db.session.add(dataset)
-        db.session.flush()
-
-        prediction = Prediction(
-            user_id=user.id,
-            dataset_id=dataset.id,
-            prediction_type="supervised",
-            model_name="LogisticRegression",
-            predicted_class=1,
-            fraud_probability=0.95,
-        )
-
-        db.session.add(prediction)
-        db.session.commit()
-
-        return user.id, dataset.id, prediction.id
+        assert db.session.query(Dataset).count() == 0
+        assert db.session.query(Prediction).count() == 0
 
 
-def test_sqlite_foreign_keys_are_enabled(app):
+def test_legacy_records_are_not_needed_to_access_workspace_data(app):
+    client = app.test_client()
+    key = secrets.token_hex(32)
+    headers = {"X-Workspace-Key": key}
+    upload = client.post(
+        "/api/v1/datasets/upload",
+        headers=headers,
+        data={
+            "file": (
+                io.BytesIO(b"Amount,Class\n10,0\n20,1\n"),
+                "temporary.csv",
+            ),
+        },
+        content_type="multipart/form-data",
+    )
+    dataset_id = upload.get_json()["dataset"]["id"]
+
+    response = client.get(
+        f"/api/v1/datasets/{dataset_id}",
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["dataset"]["original_filename"] == "temporary.csv"
+
+
+def test_workspace_content_is_not_shared_between_keys(app):
+    client = app.test_client()
+    first_headers = _upload_headers()
+    second_headers = _upload_headers()
+    upload = client.post(
+        "/api/v1/datasets/upload",
+        headers=first_headers,
+        data={
+            "file": (
+                io.BytesIO(b"Amount,Class\n10,0\n20,1\n"),
+                "temporary.csv",
+            ),
+        },
+        content_type="multipart/form-data",
+    )
+    dataset_id = upload.get_json()["dataset"]["id"]
+
+    response = client.get(
+        f"/api/v1/datasets/{dataset_id}",
+        headers=second_headers,
+    )
+
+    assert response.status_code == 404
     with app.app_context():
-        enabled = db.session.execute(
-            db.text("PRAGMA foreign_keys")
-        ).scalar()
-
-        assert enabled == 1
-
-
-def test_dataset_deletion_sets_prediction_dataset_id_null(app, records):
-    with app.app_context():
-        user_id, dataset_id, prediction_id = records
-
-        dataset = db.session.get(Dataset, dataset_id)
-        db.session.delete(dataset)
-        db.session.commit()
-
-        prediction = db.session.get(Prediction, prediction_id)
-
-        assert prediction is not None
-        assert prediction.user_id == user_id
-        assert prediction.dataset_id is None
-
-
-def test_user_deletion_cascades_related_records(app, records):
-    with app.app_context():
-        user_id, dataset_id, prediction_id = records
-
-        user = db.session.get(User, user_id)
-        db.session.delete(user)
-        db.session.commit()
-
-        assert db.session.get(User, user_id) is None
-        assert db.session.get(Dataset, dataset_id) is None
-        assert db.session.get(Prediction, prediction_id) is None
-
-
-def test_database_rejects_invalid_user_reference(app):
-    with app.app_context():
-        prediction = Prediction(
-            user_id=999999,
-            dataset_id=None,
-            prediction_type="supervised",
-            model_name="LogisticRegression",
-            predicted_class=0,
-        )
-
-        db.session.add(prediction)
-
-        with pytest.raises(IntegrityError):
-            db.session.commit()
-
-        db.session.rollback()
+        assert db.session.query(Dataset).count() == 0

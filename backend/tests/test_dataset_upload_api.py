@@ -1,28 +1,25 @@
-
 import io
+import secrets
+
 import pytest
 
 from backend.app import create_app
 from backend.app.database.extensions import db
-from backend.app.models import User, Dataset
+from backend.app.models import Dataset
+from backend.tests.workspace_helpers import upload_csv
 
 
 @pytest.fixture
 def app(tmp_path):
-    test_app = create_app({
+    app = create_app({
         "TESTING": True,
         "SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:",
-        "JWT_SECRET_KEY": "test-only-jwt-secret-key-at-least-32-bytes",
-        "SECRET_KEY": "test-only-secret",
         "UPLOAD_FOLDER": str(tmp_path),
         "MAX_CONTENT_LENGTH": 1024 * 1024,
     })
-
-    with test_app.app_context():
+    with app.app_context():
         db.create_all()
-
-        yield test_app
-
+        yield app
         db.session.remove()
         db.drop_all()
 
@@ -33,243 +30,129 @@ def client(app):
 
 
 @pytest.fixture
-def user_token(client):
-    response = client.post(
-        "/api/v1/auth/register",
-        json={
-            "email": "upload@example.test",
-            "full_name": "Upload User",
-            "password": "StrongPassword123!",
-        },
-    )
+def workspace_headers():
+    return {"X-Workspace-Key": secrets.token_hex(32)}
+
+
+def test_upload_analyzes_csv_in_temporary_workspace(app, client, workspace_headers):
+    response = upload_csv(client, workspace_headers)
 
     assert response.status_code == 201
-
-    login = client.post(
-        "/api/v1/auth/login",
-        json={
-            "email": "upload@example.test",
-            "password": "StrongPassword123!",
-        },
-    )
-
-    return login.get_json()["access_token"]
-
-
-@pytest.fixture
-def auth_headers(user_token):
-    return {"Authorization": f"Bearer {user_token}"}
-
-
-def upload(client, headers, filename="transactions.csv", content=None):
-    if content is None:
-        content = b"Time,Amount,Class\n1,100,0\n2,200,1\n"
-
-    return client.post(
-        "/api/v1/datasets/upload",
-        headers=headers,
-        data={
-            "file": (io.BytesIO(content), filename),
-        },
-        content_type="multipart/form-data",
-    )
-
-
-def test_upload_valid_csv(client, app, auth_headers):
-    response = upload(client, auth_headers)
-
-    assert response.status_code == 201
-
-    data = response.get_json()
-    dataset = data["dataset"]
-
-    assert data["success"] is True
-    assert dataset["original_filename"] == "transactions.csv"
-    assert dataset["row_count"] == 2
+    payload = response.get_json()
+    dataset = payload["dataset"]
+    assert payload["success"] is True
+    assert "deleted" in payload["message"]
+    assert dataset["original_filename"] == "dataset.csv"
+    assert dataset["row_count"] == 3
     assert dataset["column_count"] == 3
-    assert dataset["status"] == "uploaded"
-
+    assert dataset["status"] == "ready"
+    assert "stored_filename" not in dataset
     with app.app_context():
-        saved = db.session.get(Dataset, dataset["id"])
-        assert saved is not None
-        assert saved.file_size_bytes > 0
-        assert saved.stored_filename.endswith(".csv")
+        assert db.session.query(Dataset).count() == 0
 
 
-def test_upload_requires_authentication(client):
-    response = upload(client, {})
+def test_upload_requires_workspace_key(client):
+    response = upload_csv(client, {})
 
-    assert response.status_code == 401
+    assert response.status_code == 400
+    assert "workspace key" in response.get_json()["message"].lower()
 
 
-def test_upload_rejects_non_csv(client, auth_headers):
-    response = upload(
-        client,
-        auth_headers,
-        filename="transactions.xlsx",
-    )
+def test_upload_rejects_non_csv(client, workspace_headers):
+    response = upload_csv(client, workspace_headers, filename="transactions.xlsx")
 
     assert response.status_code == 415
 
 
-def test_upload_rejects_empty_file(client, auth_headers):
-    response = upload(
-        client,
-        auth_headers,
-        content=b"",
-    )
+def test_upload_rejects_empty_file(client, workspace_headers):
+    response = upload_csv(client, workspace_headers, content=b"")
 
     assert response.status_code == 400
 
 
-def test_upload_rejects_csv_without_data_rows(client, auth_headers):
-    response = upload(
+def test_upload_rejects_csv_without_data_rows(client, workspace_headers):
+    response = upload_csv(
         client,
-        auth_headers,
+        workspace_headers,
         content=b"Time,Amount,Class\n",
     )
 
     assert response.status_code == 400
 
 
-def test_upload_rejects_duplicate_headers(client, auth_headers):
-    response = upload(
-        client,
-        auth_headers,
-        content=b"Time,Amount,Amount\n1,100,200\n",
-    )
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"Time,Amount,Amount\n1,100,200\n",
+        b"Time,Amount,Class\n1,100\n",
+        b'Time,Amount\n1,"unterminated\n',
+        b"\xff\xfe\xfa",
+    ],
+)
+def test_upload_rejects_invalid_csv(client, workspace_headers, content):
+    response = upload_csv(client, workspace_headers, content=content)
 
     assert response.status_code == 400
+    assert response.get_json()["success"] is False
 
 
-def test_upload_rejects_inconsistent_rows(client, auth_headers):
-    response = upload(
-        client,
-        auth_headers,
-        content=b"Time,Amount,Class\n1,100\n",
-    )
-
-    assert response.status_code == 400
-
-
-def test_upload_rejects_malformed_csv(client, auth_headers):
-    response = upload(
-        client,
-        auth_headers,
-        content=b'Time,Amount\n1,"unterminated\n',
-    )
-
-    assert response.status_code == 400
-
-
-def test_upload_uses_unique_storage_names(client, app, auth_headers):
-    first = upload(client, auth_headers, filename="same.csv")
-    second = upload(client, auth_headers, filename="same.csv")
+def test_upload_ids_are_unique_and_history_is_workspace_scoped(
+    client,
+    workspace_headers,
+):
+    first = upload_csv(client, workspace_headers, filename="same.csv")
+    second = upload_csv(client, workspace_headers, filename="same.csv")
 
     assert first.status_code == 201
     assert second.status_code == 201
+    assert first.get_json()["dataset"]["id"] != second.get_json()["dataset"]["id"]
+    history = client.get(
+        "/api/v1/datasets/history",
+        headers=workspace_headers,
+    )
+    assert len(history.get_json()["datasets"]) == 2
 
-    first_name = first.get_json()["dataset"]["id"]
-    second_name = second.get_json()["dataset"]["id"]
-
-    assert first_name != second_name
-
-    with app.app_context():
-        datasets = Dataset.query.order_by(Dataset.id).all()
-
-        assert len(datasets) == 2
-        assert datasets[0].stored_filename != datasets[1].stored_filename
-
-
-def test_upload_does_not_expose_storage_filename(client, auth_headers):
-    response = upload(client, auth_headers)
-
-    assert response.status_code == 201
-
-    dataset = response.get_json()["dataset"]
-
-    assert "stored_filename" not in dataset
-    assert "owner_id" not in dataset
+    another_workspace = {"X-Workspace-Key": secrets.token_hex(32)}
+    isolated_history = client.get(
+        "/api/v1/datasets/history",
+        headers=another_workspace,
+    )
+    assert isolated_history.get_json()["datasets"] == []
 
 
-def test_upload_rejects_missing_file(client, auth_headers):
+def test_upload_rejects_missing_file(client, workspace_headers):
     response = client.post(
         "/api/v1/datasets/upload",
-        headers=auth_headers,
+        headers=workspace_headers,
         data={},
     )
 
     assert response.status_code == 400
 
 
-def test_upload_rejects_oversized_request(client, auth_headers):
+def test_upload_rejects_oversized_request(client, workspace_headers):
     content = b"Time,Amount\n" + b"1,100\n" * 200000
-
     response = client.post(
         "/api/v1/datasets/upload",
-        headers=auth_headers,
-        data={
-            "file": (io.BytesIO(content), "large.csv"),
-        },
+        headers=workspace_headers,
+        data={"file": (io.BytesIO(content), "large.csv")},
         content_type="multipart/form-data",
     )
 
     assert response.status_code == 413
 
 
-def test_upload_assigns_dataset_to_authenticated_user(app, client, auth_headers):
-    response = upload(client, auth_headers)
-
-    assert response.status_code == 201
-
-    dataset_id = response.get_json()["dataset"]["id"]
-
-    with app.app_context():
-        dataset = db.session.get(Dataset, dataset_id)
-
-        assert dataset is not None
-        assert dataset.owner.email == "upload@example.test"
-
-
-def test_invalid_utf8_csv_returns_400(client, auth_headers, app):
-    response = client.post(
-        "/api/v1/datasets/upload",
-        headers=auth_headers,
-        data={
-            "file": (
-                io.BytesIO(b"\xff\xfe\xfa"),
-                "invalid.csv",
-            )
-        },
-        content_type="multipart/form-data",
-    )
-
-    assert response.status_code == 400
-    assert response.get_json()["success"] is False
-
-
-def test_upload_directory_creation_failure_returns_json_error(
-    client, auth_headers, app, tmp_path, monkeypatch
+def test_upload_does_not_depend_on_persistent_upload_directory(
+    client,
+    app,
+    workspace_headers,
+    tmp_path,
 ):
-    from pathlib import Path
-
     blocking_file = tmp_path / "not_a_directory"
-    blocking_file.write_text("blocking file")
-
+    blocking_file.write_text("blocker", encoding="utf-8")
     app.config["UPLOAD_FOLDER"] = str(blocking_file / "uploads")
 
-    response = client.post(
-        "/api/v1/datasets/upload",
-        headers=auth_headers,
-        data={
-            "file": (
-                io.BytesIO(b"Time,Amount\n1,100\n"),
-                "test.csv",
-            )
-        },
-        content_type="multipart/form-data",
-    )
+    response = upload_csv(client, workspace_headers)
 
-    assert response.status_code == 500
-    assert response.is_json
-    assert response.get_json()["success"] is False
+    assert response.status_code == 201
+    assert blocking_file.read_text(encoding="utf-8") == "blocker"

@@ -1,392 +1,247 @@
-
 import csv
-import uuid
+import logging
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
-from flask import Blueprint, current_app, jsonify, request
-from flask_jwt_extended import get_jwt_identity, jwt_required
-from sqlalchemy.exc import IntegrityError
+import numpy as np
+import pandas as pd
+from flask import Blueprint, current_app, g, jsonify, request
 from werkzeug.utils import secure_filename
+
 from backend.app.services.dataset_analysis.analysis_service import (
     DatasetAnalysisService,
 )
+from backend.app.services.workspace_store import (
+    WorkspaceLimitError,
+    workspace_store,
+)
 
-from backend.app.database.extensions import db
-from backend.app.models import Dataset, User
 
-
+logger = logging.getLogger(__name__)
 datasets_bp = Blueprint("datasets", __name__)
+
+MAX_DATASET_ROWS = 100_000
+MAX_DATASET_COLUMNS = 500
+MAX_DATASET_BYTES = 20 * 1024 * 1024
+PREVIEW_ROWS = 20
 
 
 def error_response(message, status_code):
-    return jsonify({
-        "success": False,
-        "message": message,
-    }), status_code
+    return jsonify({"success": False, "message": message}), status_code
 
 
 def inspect_csv(file_path):
-    """Validate CSV structure and return its row and column counts."""
-
-    with open(
-        file_path,
-        "r",
-        encoding="utf-8-sig",
-        newline="",
-    ) as csv_file:
-
+    with open(file_path, "r", encoding="utf-8-sig", newline="") as csv_file:
         reader = csv.reader(csv_file, strict=True)
-
         try:
             headers = next(reader, None)
-
             if not headers:
                 raise ValueError("CSV file is empty.")
 
             headers = [header.strip() for header in headers]
-
             if any(not header for header in headers):
                 raise ValueError("CSV contains an empty column name.")
-
             if len(headers) != len(set(headers)):
                 raise ValueError("CSV contains duplicate column names.")
+            if len(headers) > MAX_DATASET_COLUMNS:
+                raise ValueError(
+                    f"CSV exceeds the {MAX_DATASET_COLUMNS}-column limit."
+                )
 
             row_count = 0
-
             for row in reader:
                 if not row or all(not value.strip() for value in row):
                     continue
-
                 if len(row) != len(headers):
                     raise ValueError(
                         "CSV contains rows with inconsistent column counts."
                     )
-
                 row_count += 1
+                if row_count > MAX_DATASET_ROWS:
+                    raise ValueError(
+                        f"CSV exceeds the {MAX_DATASET_ROWS:,}-row limit."
+                    )
 
-            if row_count == 0:
+            if not row_count:
                 raise ValueError("CSV must contain at least one data row.")
-
             return row_count, len(headers)
-
         except csv.Error as exc:
             raise ValueError("CSV file is malformed.") from exc
 
 
+def _json_safe(value):
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, tuple):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
+    if pd.isna(value):
+        return None
+    return value
+
+
+def _public_dataset(dataset):
+    return {
+        key: dataset[key]
+        for key in (
+            "id",
+            "original_filename",
+            "row_count",
+            "column_count",
+            "status",
+            "dataset_type",
+            "target_column",
+            "task_type",
+            "created_at",
+        )
+    }
+
+
+def _get_dataset(dataset_id):
+    return g.workspace.data["datasets"].get(str(dataset_id))
+
+
 @datasets_bp.post("/datasets/upload")
-@jwt_required()
 def upload_dataset():
-
-    if "file" not in request.files:
+    uploaded_file = request.files.get("file")
+    if uploaded_file is None:
         return error_response("A CSV file is required.", 400)
-
-    uploaded_file = request.files["file"]
-
     if not uploaded_file.filename:
         return error_response("A filename is required.", 400)
 
     original_filename = secure_filename(uploaded_file.filename)
+    if not original_filename or Path(original_filename).suffix.lower() != ".csv":
+        return error_response("Only CSV files with a valid filename are supported.", 415)
 
-    if not original_filename:
-        return error_response("Invalid filename.", 400)
-
-    if Path(original_filename).suffix.lower() != ".csv":
-        return error_response("Only CSV files are supported.", 415)
-
-    identity = get_jwt_identity()
-
-    try:
-        user_id = int(identity)
-    except (TypeError, ValueError):
-        return error_response("Invalid authentication identity.", 401)
-
-    user = db.session.get(User, user_id)
-
-    if not user or not user.is_active:
-        return error_response("User account is unavailable.", 401)
-
-
-    upload_folder = Path(current_app.config["UPLOAD_FOLDER"])
-
-    stored_filename = f"{uuid.uuid4().hex}.csv"
-    stored_path = upload_folder / stored_filename
+    content = uploaded_file.read(MAX_DATASET_BYTES + 1)
+    if len(content) > MAX_DATASET_BYTES:
+        return error_response("CSV exceeds the 20 MB upload limit.", 413)
+    if not content:
+        return error_response("Uploaded file is empty.", 400)
 
     try:
-        upload_folder.mkdir(parents=True, exist_ok=True)
-
-        uploaded_file.save(stored_path)
-
-        file_size = stored_path.stat().st_size
-
-        if file_size == 0:
-            stored_path.unlink(missing_ok=True)
-            return error_response("Uploaded file is empty.", 400)
-
-        row_count, column_count = inspect_csv(stored_path)
-
-        dataset = Dataset(
-            owner_id=user.id,
-            original_filename=original_filename,
-            stored_filename=stored_filename,
-            file_format="csv",
-            file_size_bytes=file_size,
-            row_count=row_count,
-            column_count=column_count,
-            status="uploaded",
-            dataset_type="general",
-        )
-
-        db.session.add(dataset)
-        db.session.commit()
-
-        return jsonify({
-            "success": True,
-            "message": "Dataset uploaded successfully.",
-            "dataset": dataset.to_dict(),
-        }), 201
-
+        with tempfile.TemporaryDirectory(prefix="fraudshield-analysis-") as folder:
+            path = Path(folder) / "upload.csv"
+            path.write_bytes(content)
+            row_count, column_count = inspect_csv(path)
+            analysis = DatasetAnalysisService.analyze_csv(path)
+            charts = DatasetAnalysisService.generate_chart_data(path)
+            preview_frame = pd.read_csv(path, nrows=PREVIEW_ROWS)
+            preview_frame = preview_frame.replace([np.inf, -np.inf], np.nan)
+            preview_frame = preview_frame.astype(object).where(
+                pd.notna(preview_frame),
+                None,
+            )
+            preview = {
+                "columns": [str(column) for column in preview_frame.columns],
+                "rows": _json_safe(preview_frame.to_dict(orient="records")),
+                "preview_row_count": len(preview_frame),
+            }
     except ValueError as exc:
-        db.session.rollback()
-        stored_path.unlink(missing_ok=True)
         return error_response(str(exc), 400)
-
-    except IntegrityError:
-        db.session.rollback()
-        stored_path.unlink(missing_ok=True)
-        return error_response("Dataset could not be registered.", 409)
-
+    except (pd.errors.ParserError, pd.errors.EmptyDataError, UnicodeDecodeError):
+        return error_response("CSV is invalid or malformed.", 400)
     except Exception:
-        db.session.rollback()
-        stored_path.unlink(missing_ok=True)
-        current_app.logger.exception("Dataset upload failed.")
-        return error_response("Dataset upload failed.", 500)
+        logger.exception("Temporary dataset analysis failed.")
+        return error_response("Dataset could not be analyzed.", 500)
 
-
-@datasets_bp.get("/datasets/<int:dataset_id>")
-@jwt_required()
-def inspect_dataset(dataset_id):
-
-    identity = get_jwt_identity()
-
+    datasets = g.workspace.data["datasets"]
+    dataset_id = max((int(value) for value in datasets), default=0) + 1
+    dataset = {
+        "id": dataset_id,
+        "original_filename": original_filename,
+        "row_count": row_count,
+        "column_count": column_count,
+        "status": "ready",
+        "dataset_type": (
+            "credit_card_fraud" if "Class" in preview["columns"] else "general"
+        ),
+        "target_column": "Class" if "Class" in preview["columns"] else None,
+        "task_type": None,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "analysis": _json_safe(analysis),
+        "charts": _json_safe(charts),
+        "preview": preview,
+    }
     try:
-        user_id = int(identity)
-    except (TypeError, ValueError):
-        return error_response("Invalid authentication identity.", 401)
-
-    user = db.session.get(User, user_id)
-
-    if not user or not user.is_active:
-        return error_response("User account is unavailable.", 401)
-
-    dataset = Dataset.query.filter_by(
-        id=dataset_id,
-        owner_id=user_id,
-    ).first()
-
-    if not dataset:
-        return error_response("Dataset not found.", 404)
-
-    stored_path = (
-        Path(current_app.config["UPLOAD_FOLDER"])
-        / dataset.stored_filename
-    )
-
-    if not stored_path.is_file():
-        return error_response("Dataset file is unavailable.", 404)
+        workspace_store.put(g.workspace, "datasets", dataset_id, dataset)
+    except WorkspaceLimitError as exc:
+        return error_response(str(exc), 413)
 
     return jsonify({
         "success": True,
-        "dataset": dataset.to_dict(),
-    }), 200
-
-
-@datasets_bp.post("/datasets/<int:dataset_id>/analyze")
-@jwt_required()
-def analyze_dataset(dataset_id):
-
-    identity = get_jwt_identity()
-
-    try:
-        user_id = int(identity)
-    except (TypeError, ValueError):
-        return error_response("Invalid authentication identity.", 401)
-
-    user = db.session.get(User, user_id)
-
-    if not user or not user.is_active:
-        return error_response("User account is unavailable.", 401)
-
-    dataset = Dataset.query.filter_by(
-        id=dataset_id,
-        owner_id=user_id,
-    ).first()
-
-    if not dataset:
-        return error_response("Dataset not found.", 404)
-
-    stored_path = (
-        Path(current_app.config["UPLOAD_FOLDER"])
-        / dataset.stored_filename
-    )
-
-    if not stored_path.is_file():
-        return error_response("Dataset file is unavailable.", 404)
-
-    try:
-        analysis = DatasetAnalysisService.analyze_csv(stored_path)
-
-        if (
-            analysis["summary"]["row_count"] != dataset.row_count
-            or analysis["summary"]["column_count"] != dataset.column_count
-        ):
-            return error_response(
-                "Dataset metadata does not match the stored file.",
-                409,
-            )
-
-        dataset.analysis_metadata = analysis
-        dataset.status = "ready"
-
-        db.session.commit()
-
-        return jsonify({
-            "success": True,
-            "message": "Dataset analysis completed successfully.",
-            "dataset_id": dataset.id,
-            "analysis": analysis,
-        }), 200
-
-    except ValueError as exc:
-        db.session.rollback()
-        return error_response(str(exc), 400)
-
-    except Exception:
-        db.session.rollback()
-        current_app.logger.exception("Dataset analysis failed.")
-        return error_response("Dataset analysis failed.", 500)
-
-@datasets_bp.get("/datasets/<int:dataset_id>/charts")
-@jwt_required()
-def get_dataset_charts(dataset_id):
-
-    identity = get_jwt_identity()
-
-    try:
-        user_id = int(identity)
-    except (TypeError, ValueError):
-        return error_response("Invalid authentication identity.", 401)
-
-    user = db.session.get(User, user_id)
-
-    if not user or not user.is_active:
-        return error_response("User account is unavailable.", 401)
-
-    dataset = Dataset.query.filter_by(
-        id=dataset_id,
-        owner_id=user_id,
-    ).first()
-
-    if not dataset:
-        return error_response("Dataset not found.", 404)
-
-    stored_path = (
-        Path(current_app.config["UPLOAD_FOLDER"])
-        / dataset.stored_filename
-    )
-
-    if not stored_path.is_file():
-        return error_response("Dataset file is unavailable.", 404)
-
-    try:
-        actual_rows, actual_columns = inspect_csv(stored_path)
-
-        if (
-            actual_rows != dataset.row_count
-            or actual_columns != dataset.column_count
-        ):
-            return error_response(
-                "Dataset metadata does not match the stored file.",
-                409,
-            )
-
-        chart_data = DatasetAnalysisService.generate_chart_data(
-            stored_path
-        )
-
-        return jsonify({
-            "success": True,
-            "dataset_id": dataset.id,
-            "charts": chart_data,
-        }), 200
-
-    except ValueError as exc:
-        return error_response(str(exc), 400)
-
-    except Exception:
-        current_app.logger.exception("Dataset chart generation failed.")
-        return error_response("Dataset chart generation failed.", 500)
+        "message": "Dataset analyzed in temporary memory; the uploaded file was deleted.",
+        "dataset": _public_dataset(dataset),
+        "analysis": dataset["analysis"],
+        "charts": dataset["charts"],
+        "preview": dataset["preview"],
+    }), 201
 
 
 @datasets_bp.get("/datasets/history")
-@jwt_required()
 def get_dataset_history():
+    datasets = sorted(
+        g.workspace.data["datasets"].values(),
+        key=lambda item: (item["created_at"], item["id"]),
+        reverse=True,
+    )
+    return jsonify({
+        "success": True,
+        "datasets": [_public_dataset(dataset) for dataset in datasets],
+        "pagination": {
+            "page": 1,
+            "per_page": len(datasets),
+            "total_records": len(datasets),
+            "total_pages": 1 if datasets else 0,
+        },
+    }), 200
 
-    identity = get_jwt_identity()
 
-    try:
-        user_id = int(identity)
-    except (TypeError, ValueError):
-        return error_response("Invalid authentication identity.", 401)
+@datasets_bp.get("/datasets/<int:dataset_id>")
+def inspect_dataset(dataset_id):
+    dataset = _get_dataset(dataset_id)
+    if not dataset:
+        return error_response("Dataset not found in this temporary workspace.", 404)
+    return jsonify({"success": True, "dataset": _public_dataset(dataset)}), 200
 
-    user = db.session.get(User, user_id)
 
-    if not user or not user.is_active:
-        return error_response("User account is unavailable.", 401)
+@datasets_bp.post("/datasets/<int:dataset_id>/analyze")
+def analyze_dataset(dataset_id):
+    dataset = _get_dataset(dataset_id)
+    if not dataset:
+        return error_response("Dataset not found in this temporary workspace.", 404)
+    return jsonify({
+        "success": True,
+        "dataset_id": dataset_id,
+        "analysis": dataset["analysis"],
+    }), 200
 
-    try:
-        page = request.args.get("page", default="1")
-        per_page = request.args.get("per_page", default="10")
 
-        if not page.isdigit() or not per_page.isdigit():
-            return error_response("Invalid pagination parameters.", 400)
+@datasets_bp.get("/datasets/<int:dataset_id>/charts")
+def get_dataset_charts(dataset_id):
+    dataset = _get_dataset(dataset_id)
+    if not dataset:
+        return error_response("Dataset not found in this temporary workspace.", 404)
+    return jsonify({
+        "success": True,
+        "dataset_id": dataset_id,
+        "charts": dataset["charts"],
+    }), 200
 
-        page = int(page)
-        per_page = int(per_page)
 
-        if page < 1 or per_page < 1 or per_page > 100:
-            return error_response(
-                "Page must be positive and per_page must be between 1 and 100.",
-                400,
-            )
-
-        pagination = (
-            Dataset.query
-            .filter_by(owner_id=user_id)
-            .order_by(
-                Dataset.created_at.desc(),
-                Dataset.id.desc(),
-            )
-            .paginate(
-                page=page,
-                per_page=per_page,
-                error_out=False,
-            )
-        )
-
-        return jsonify({
-            "success": True,
-            "datasets": [
-                dataset.to_dict()
-                for dataset in pagination.items
-            ],
-            "pagination": {
-                "page": pagination.page,
-                "per_page": pagination.per_page,
-                "total_records": pagination.total,
-                "total_pages": pagination.pages,
-            },
-        }), 200
-
-    except Exception:
-        current_app.logger.exception("Dataset history retrieval failed.")
-        return error_response("Could not retrieve dataset history.", 500)
+@datasets_bp.get("/datasets/<int:dataset_id>/preview")
+def preview_dataset(dataset_id):
+    dataset = _get_dataset(dataset_id)
+    if not dataset:
+        return error_response("Dataset not found in this temporary workspace.", 404)
+    return jsonify({
+        "success": True,
+        "dataset_id": dataset_id,
+        **dataset["preview"],
+    }), 200

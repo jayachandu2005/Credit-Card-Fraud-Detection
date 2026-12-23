@@ -2,28 +2,17 @@
 import pytest
 
 from backend.app import create_app
-from backend.app.database.extensions import db
+from backend.app.services.workspace_store import workspace_store
+from backend.tests.workspace_helpers import workspace_headers
 
 
 @pytest.fixture()
 def app():
-    test_app = create_app({
+    return create_app({
         "TESTING": True,
-        "SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:",
-        "JWT_SECRET_KEY": "test-only-jwt-secret-key-at-least-32-bytes",
-        "SECRET_KEY": "test-only-secret",
         "GEMINI_API_KEY": "",
         "GEMINI_MODEL": "test-model",
     })
-
-    with test_app.app_context():
-        db.create_all()
-
-    yield test_app
-
-    with test_app.app_context():
-        db.session.remove()
-        db.drop_all()
 
 
 @pytest.fixture()
@@ -33,37 +22,16 @@ def client(app):
 
 @pytest.fixture()
 def auth_headers(client):
-    register_response = client.post(
-        "/api/v1/auth/register",
-        json={
-            "email": "chatbot@example.test",
-            "full_name": "Chatbot Demo User",
-            "password": "DemoPassword123!",
-        },
-    )
-    assert register_response.status_code == 201
-
-    login_response = client.post(
-        "/api/v1/auth/login",
-        json={
-            "email": "chatbot@example.test",
-            "password": "DemoPassword123!",
-        },
-    )
-    assert login_response.status_code == 200
-
-    token = login_response.get_json()["access_token"]
-
-    return {"Authorization": f"Bearer {token}"}
+    return workspace_headers()
 
 
-def test_chatbot_requires_authentication(client):
+def test_chatbot_requires_workspace_key(client):
     response = client.post(
         "/api/v1/chatbot/chat",
         json={"message": "Explain fraud detection."},
     )
 
-    assert response.status_code == 401
+    assert response.status_code == 400
 
 
 def test_chatbot_rejects_invalid_json(client, auth_headers):
@@ -233,3 +201,68 @@ def test_chatbot_handles_unexpected_service_error(
 
     assert response.status_code == 500
     assert response.get_json()["success"] is False
+
+
+def test_chatbot_sends_verified_dataset_and_model_context(
+    client,
+    auth_headers,
+    app,
+    monkeypatch,
+):
+    from backend.app.api.routes.chatbot import GeminiService
+
+    workspace = workspace_store.get_or_create(
+        auth_headers["X-Workspace-Key"],
+    )
+    dataset_id = 1
+    model_id = 1
+    workspace_store.put(workspace, "datasets", dataset_id, {
+        "id": dataset_id,
+        "analysis": {
+            "summary": {
+                "row_count": 100,
+                "column_count": 3,
+                "total_missing_values": 5,
+                "quality_score": 92.5,
+            },
+            "insights": ["Five missing values were found."],
+            "recommendations": ["Review and impute missing values."],
+        },
+    })
+    workspace_store.put(workspace, "models", model_id, {
+        "id": model_id,
+        "model_name": "Verified Regressor",
+        "algorithm": "Random Forest Regressor",
+        "task_type": "regression",
+        "target_column": "price",
+        "metrics": {"test_metrics": {"mae": 12.5, "r2_score": 0.91}},
+    })
+
+    def fake_generate_response(self, message, context=None):
+        assert "Verified dataset analysis" in context
+        assert "Five missing values were found." in context
+        assert "Review and impute missing values." in context
+        assert "Verified AutoML model" in context
+        assert "0.91" in context
+        return "Verified findings and recommendations were used."
+
+    monkeypatch.setattr(
+        GeminiService,
+        "generate_response",
+        fake_generate_response,
+    )
+
+    response = client.post(
+        "/api/v1/chatbot/chat",
+        json={
+            "message": "Explain this dataset and model.",
+            "dataset_id": dataset_id,
+            "model_id": model_id,
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["data"]["answer"] == (
+        "Verified findings and recommendations were used."
+    )

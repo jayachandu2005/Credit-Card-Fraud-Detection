@@ -55,24 +55,20 @@ class Config:
     ENVIRONMENT = os.getenv("FLASK_ENV", "development").strip().lower()
     DEBUG = get_bool("DEBUG", False)
 
-    SECRET_KEY = os.getenv("SECRET_KEY", "")
-    JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "")
-
     API_PREFIX = os.getenv("API_PREFIX", "/api/v1").rstrip("/")
 
     CORS_ORIGINS = [
         origin.strip()
         for origin in os.getenv(
             "CORS_ORIGINS",
-            "http://localhost:5173"
+            (
+                ""
+                if ENVIRONMENT == "production"
+                else "http://localhost:5173"
+            ),
         ).split(",")
         if origin.strip()
     ]
-
-    DATABASE_URL = os.getenv(
-        "DATABASE_URL",
-        "sqlite:///fraudshield_dev.db"
-    )
 
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
     GEMINI_MODEL = os.getenv(
@@ -83,10 +79,22 @@ class Config:
     UPLOAD_FOLDER = get_path("UPLOAD_FOLDER", "storage/uploads")
     REPORT_FOLDER = get_path("REPORT_FOLDER", "storage/reports")
     MODEL_FOLDER = get_path("MODEL_FOLDER", "storage/models")
-
-    MAX_CONTENT_LENGTH = (
-        get_int("MAX_CONTENT_LENGTH_MB", 100) * 1024 * 1024
+    ORIGINAL_DATASET_PATH = get_path(
+        "ORIGINAL_DATASET_PATH",
+        "../data/creditcard.csv",
     )
+
+    MAX_CONTENT_LENGTH = get_int("MAX_CONTENT_LENGTH_MB", 22) * 1024 * 1024
+    RATE_LIMIT_REQUESTS = get_int("RATE_LIMIT_REQUESTS", 120)
+    RATE_LIMIT_WINDOW_SECONDS = get_int("RATE_LIMIT_WINDOW_SECONDS", 60)
+    WORKSPACE_TTL_SECONDS = get_int("WORKSPACE_TTL_SECONDS", 1800)
+    WORKSPACE_MAX_LIFETIME_SECONDS = get_int(
+        "WORKSPACE_MAX_LIFETIME_SECONDS",
+        43200,
+    )
+    WORKSPACE_MAX_COUNT = get_int("WORKSPACE_MAX_COUNT", 250)
+    WORKSPACE_MAX_BYTES_MB = get_int("WORKSPACE_MAX_BYTES_MB", 32)
+    WORKSPACE_TOTAL_BYTES_MB = get_int("WORKSPACE_TOTAL_BYTES_MB", 256)
 
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
@@ -97,18 +105,15 @@ class Config:
         if not cls.API_PREFIX.startswith("/"):
             raise ValueError("API_PREFIX must start with '/'.")
 
-        if cls.ENVIRONMENT == "production":
-            if not cls.SECRET_KEY or cls.SECRET_KEY.startswith("replace-"):
-                raise ValueError("A secure SECRET_KEY is required in production.")
+        if cls.ENVIRONMENT == "production" and cls.DEBUG:
+            raise ValueError("DEBUG must be disabled in production.")
 
-            if not cls.JWT_SECRET_KEY or cls.JWT_SECRET_KEY.startswith("replace-"):
-                raise ValueError("A secure JWT_SECRET_KEY is required in production.")
-
-            if cls.SECRET_KEY == cls.JWT_SECRET_KEY:
-                raise ValueError("SECRET_KEY and JWT_SECRET_KEY must be different.")
-
-            if cls.DEBUG:
-                raise ValueError("DEBUG must be disabled in production.")
+        if cls.ENVIRONMENT == "production" and (
+            not cls.CORS_ORIGINS or "*" in cls.CORS_ORIGINS
+        ):
+            raise ValueError(
+                "CORS_ORIGINS must contain the exact frontend origin in production."
+            )
 
         if cls.LOG_LEVEL not in {
             "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"

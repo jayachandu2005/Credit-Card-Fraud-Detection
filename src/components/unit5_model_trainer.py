@@ -5,6 +5,10 @@ import joblib
 import numpy as np
 import pandas as pd
 
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.impute import SimpleImputer
+
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
 from xgboost import XGBClassifier
@@ -187,7 +191,16 @@ class Unit5ModelTrainer:
 
             # Step 5: Save tuned winner
             os.makedirs("artifacts", exist_ok=True)
-            joblib.dump(best_model, self.model_path)
+            preprocessor = Pipeline([
+                ("imputer", SimpleImputer(strategy="median")),
+                ("scaler", StandardScaler()),
+            ])
+            saved_pipeline = Pipeline([
+                ("preprocessor", preprocessor),
+                ("model", best_model),
+            ])
+            saved_pipeline.fit(X_train, y_train)
+            joblib.dump(saved_pipeline, self.model_path)
 
             print(f"\nTuned model saved to: {self.model_path}")
             logging.info("Unit 5 tuned model saved successfully")

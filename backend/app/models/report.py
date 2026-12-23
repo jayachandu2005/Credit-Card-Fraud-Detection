@@ -30,6 +30,13 @@ class Report(db.Model):
         index=True,
     )
 
+    prediction_id = db.Column(
+        db.Integer,
+        db.ForeignKey("predictions.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+
     title = db.Column(
         db.String(200),
         nullable=False,
@@ -68,10 +75,12 @@ class Report(db.Model):
     owner = db.relationship("User")
     dataset = db.relationship("Dataset")
     automl_model = db.relationship("AutoMLModel")
+    prediction = db.relationship("Prediction")
 
     __table_args__ = (
         db.CheckConstraint(
-            "report_type IN ('dataset_analysis', 'automl_evaluation')",
+            "report_type IN "
+            "('dataset_analysis', 'automl_evaluation', 'fraud_prediction')",
             name="ck_reports_type",
         ),
         db.CheckConstraint(
@@ -84,12 +93,21 @@ class Report(db.Model):
                 report_type = 'dataset_analysis'
                 AND dataset_id IS NOT NULL
                 AND automl_model_id IS NULL
+                AND prediction_id IS NULL
             )
             OR
             (
                 report_type = 'automl_evaluation'
                 AND automl_model_id IS NOT NULL
                 AND dataset_id IS NULL
+                AND prediction_id IS NULL
+            )
+            OR
+            (
+                report_type = 'fraud_prediction'
+                AND prediction_id IS NOT NULL
+                AND dataset_id IS NULL
+                AND automl_model_id IS NULL
             )
             """,
             name="ck_reports_source",
@@ -103,6 +121,7 @@ class Report(db.Model):
             "report_type": self.report_type,
             "dataset_id": self.dataset_id,
             "automl_model_id": self.automl_model_id,
+            "prediction_id": self.prediction_id,
             "status": self.status,
             "summary": self.summary,
             "created_at": (

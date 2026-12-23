@@ -1,323 +1,197 @@
-# Credit Card Fraud Detection
+# FraudShield AI
 
-An end-to-end Machine Learning project that detects fraudulent credit card transactions using classification algorithms. The project includes data ingestion, preprocessing, model comparison, cross-validation, hyperparameter tuning, model evaluation, and transaction prediction through a Streamlit web application.
+FraudShield AI is an anonymous credit-card fraud analytics application built
+around the repository's original dataset and trained models. The web app uses a
+React, TypeScript, and Vite frontend with a Flask API. It does not require user
+accounts or a database.
 
-## 1. Project Overview
+## Privacy and temporary workspaces
 
-Credit card fraud is a major challenge in financial transactions. This project uses Machine Learning techniques to identify potentially fraudulent credit card transactions and distinguish them from legitimate transactions.
+- The Overview is calculated only from `data/creditcard.csv`. User uploads do
+  not affect its statistics or charts.
+- A browser tab creates an opaque, random 256-bit workspace key. It isolates
+  temporary datasets, predictions, AutoML artifacts, reports, and AI Assistant
+  conversation state; it is not an account or login credential.
+- Uploaded files are processed in memory or a request-scoped temporary
+  directory and are not saved as durable uploads or transaction records.
+- Temporary server state expires after 30 minutes of inactivity and no later
+  than 12 hours after creation. Users can also select **Clear session**.
+- Closing or navigating away from the browser tab sends a best-effort cleanup
+  request; the server-side expiry remains the fallback if the browser cannot
+  deliver it.
+- Workspace state is held in backend process memory. It is lost on a backend
+  restart or redeploy, and cannot be shared across backend instances. Configure
+  Render for exactly one backend instance and one Gunicorn worker initially.
+- Browser-only session state, including the workspace key and assistant
+  conversation, is cleared when the browser tab session ends. AutoML source
+  files are held only in browser memory and must be uploaded again after a
+  reload.
 
-The main objective is to build a classification system that can detect fraudulent transactions from a highly imbalanced dataset.
+The workspace key is a high-entropy namespace selector, not authentication.
+Anyone who obtains a key could access that temporary workspace, so do not share
+workspace URLs or browser storage. HTTPS and exact-origin CORS should be used
+in production.
 
-## 2. Problem Statement
+## Dataset and model
 
-The dataset contains a highly imbalanced distribution of legitimate and fraudulent transactions. Fraudulent transactions represent a very small proportion of the total dataset, making accurate detection challenging.
+The original dataset has the feature columns `Time`, `V1`–`V28`, and `Amount`,
+plus the `Class` label. `Time` is elapsed seconds, and `V1`–`V28` are
+anonymized PCA components; they are not ordinary transaction fields. Fraud
+Detection therefore prioritizes CSV batch prediction and only offers sample
+transactions drawn from the original dataset.
 
-This project compares multiple classification algorithms and evaluates their performance using different metrics, including ROC-AUC, PR-AUC, Precision, Recall, and F1-score.
+The application uses the existing supervised scikit-learn pipeline and
+Isolation Forest artifacts; it does not retrain or replace them. Keep
+`artifacts/model.pkl`, `artifacts/isolation_forest.pkl`, and
+`artifacts/isolation_forest_metadata.json` in the backend deployment build
+context. The readiness endpoint reports whether those artifacts and the
+original dataset are present.
 
-## 3. Dataset Information
+## Run locally with Docker Compose
 
-- Total Transactions: 284,807
-- Total Columns: 31
-- Input Features: 30
-- Target Column: `Class`
+Compose provides the required local defaults; no environment file is needed
+unless you want the optional Gemini integration. If configured, set
+`GEMINI_API_KEY` in an ignored local `.env` file. Do not overwrite an existing
+`.env` file.
 
-**Target Variable:**
+```powershell
+docker compose up --build -d
+docker compose ps
+```
 
-- `0` – Legitimate Transaction
-- `1` – Fraudulent Transaction
+The frontend is available at `http://localhost:5173`; the API health endpoint
+is `http://localhost:5000/api/v1/health/ready`. Docker Compose binds both
+services to loopback. PostgreSQL is not started or required.
 
-**Class Distribution:**
+For local frontend development, set `VITE_API_URL=/api/v1` in
+`frontend/.env` and run:
 
-- Legitimate Transactions: 284,315
-- Fraudulent Transactions: 492
+```powershell
+Set-Location frontend
+npm ci
+npm run dev
+```
 
-The dataset contains the following input features:
+For local backend development, use Python 3.12 and the pinned requirements
+used by the Docker image. With `uv` installed, create and populate an isolated
+environment from the project root:
 
-- `Time`
-- `V1` to `V28`
-- `Amount`
+```powershell
+uv venv --python 3.12 backend\.venv
+uv pip install --python backend\.venv\Scripts\python.exe -r backend\requirements.txt
+.\backend\.venv\Scripts\Activate.ps1
+```
 
-The V1 to V28 features are PCA-transformed numerical features.
+Then run the Flask API from the project root:
 
-Because the dataset is highly imbalanced, accuracy alone is not sufficient to evaluate the model.
+```powershell
+$env:CORS_ORIGINS = "http://localhost:5173"
+python -m backend.wsgi
+```
 
-## 4. Technologies Used
+Backend settings and their defaults are listed in `.env.example` and
+`backend/.env.example`. Optional Gemini integration requires `GEMINI_API_KEY`;
+leave it empty to disable that external integration. Never commit API keys or
+other secrets.
 
-- Python
-- Pandas
-- NumPy
-- Scikit-learn
-- XGBoost
-- Matplotlib
-- Seaborn
-- Joblib
-- Streamlit
-- Git and GitHub
+## Deploy to Render
 
-**Machine Learning Algorithms:**
+### Required build assets
 
-- Logistic Regression
-- Random Forest Classifier
-- XGBoost Classifier
+The Docker build must contain `data/creditcard.csv` and
+`artifacts/model.pkl`, `artifacts/isolation_forest.pkl`, and
+`artifacts/isolation_forest_metadata.json`. The current `.gitignore` excludes
+both `data/` and `artifacts/`, so verify that your Render build source actually
+provides these files. The original CSV is 150,828,752 bytes, above GitHub's
+regular 100 MB per-file limit; use a Render-compatible asset delivery method
+(and verify the files are present in the built service). Do not assume files
+present only in a local working copy will be available to Render.
 
-## 5. Project Structure
+Recommended: keep immutable, versioned dataset/model assets in a private
+object-storage bucket. Render supports Docker BuildKit secret mounts; use a
+read-only secret file to fetch the pinned objects during the build and verify
+their SHA-256 checksums before including them in the image. Add the exact
+secret filename to `.dockerignore` (Render also copies secret files into the
+build context), mount it only for the download instruction, and never pass
+credentials as Docker build arguments or copy the secret into the image. This
+repository does not yet contain the bucket fetcher or its secret
+configuration, so the asset-delivery step must be completed before a Git-based
+Render deploy can pass readiness. See [Render's Docker secrets guidance](https://render.com/docs/docker-secrets).
+
+Deploy two Render services. Do not enable autoscaling or add a second API
+instance while workspace state is process-local.
+
+### 1. Flask API web service
+
+- **Runtime:** Docker
+- **Root directory:** repository root
+- **Dockerfile path:** `./Dockerfile`
+- **Health check path:** `/api/v1/health/ready`
+- **Instances:** one
+- **Workers:** one (the Dockerfile starts Gunicorn with one worker and four
+  threads)
+- **Build command:** handled by the Dockerfile
+- **Start command:** handled by the Dockerfile:
+  `gunicorn --bind 0.0.0.0:${PORT:-5000} --workers 1 --threads 4 --timeout 120 backend.wsgi:app`
+
+Set these environment variables on the API service:
 
 ```text
-credit-card-fraud-detection/
-│
-├── data/
-│   └── creditcard.csv
-│
-├── artifacts/
-│   ├── raw.csv
-│   ├── train.csv
-│   ├── test.csv
-│   ├── preprocessor.pkl
-│   └── model.pkl
-│
-├── reports/
-│   └── unit5_model_comparison.csv
-│
-├── logs/
-│
-├── notebooks/
-│   └── Credit_Card_Fraud_Detection.ipynb
-│
-├── src/
-│   ├── components/
-│   │   ├── data_ingestion.py
-│   │   ├── data_transformation.py
-│   │   ├── model_trainer.py
-│   │   ├── model_trainer_backup.py
-│   │   └── unit5_model_trainer.py
-│   │
-│   ├── pipeline/
-│   │   ├── train_pipeline.py
-│   │   ├── unit5_train_pipeline.py
-│   │   └── predict_pipeline.py
-│   │
-│   ├── exception.py
-│   ├── logger.py
-│   └── __init__.py
-│
-├── app.py
-├── requirements.txt
-├── .gitignore
-└── README.md
+FLASK_ENV=production
+DEBUG=false
+CORS_ORIGINS=https://<your-frontend-service>.onrender.com
+MAX_CONTENT_LENGTH_MB=22
+RATE_LIMIT_REQUESTS=120
+RATE_LIMIT_WINDOW_SECONDS=60
+WORKSPACE_TTL_SECONDS=1800
+WORKSPACE_MAX_LIFETIME_SECONDS=43200
+WORKSPACE_MAX_COUNT=250
+WORKSPACE_MAX_BYTES_MB=32
+WORKSPACE_TOTAL_BYTES_MB=256
 ```
 
-## 6. Machine Learning Workflow
+Set `GEMINI_API_KEY` only if the optional AI integration is enabled. Do not set
+`DATABASE_URL`; the application does not need hosted PostgreSQL. Render
+restarts and redeployments clear all in-memory workspaces.
 
-1. **Data Ingestion:** Load the credit card dataset, validate the target column, and split the data into training and testing sets using stratified sampling.
+### 2. Frontend Static Site
 
-2. **Data Transformation:** Handle missing values, scale numerical features, and prepare the data for model training.
+- **Root directory:** `frontend`
+- **Build command:** `npm ci && npm run build`
+- **Publish directory:** `dist`
+- **Environment variable at build time:**
+  `VITE_API_URL=https://<your-api-service>.onrender.com/api/v1`
 
-3. **Model Training:** Train classification models using Logistic Regression and Random Forest in the initial training experiment.
+After creating the frontend, update the API service's `CORS_ORIGINS` to the
+frontend's exact HTTPS origin (no path or trailing slash), then redeploy the
+API. Set the frontend API URL to the API service's HTTPS URL before building.
+Static-site client-side routes are rewritten to `index.html` by
+`frontend/public/_redirects`.
 
-4. **Model Comparison:** Compare Logistic Regression, Random Forest, and XGBoost using 5-fold Stratified Cross-Validation.
+Render deployment instructions describe configuration only; no live Render
+deployment or production URL has been tested.
 
-5. **Hyperparameter Tuning:** Apply GridSearchCV to find the best hyperparameters for the selected model.
+## Checks
 
-6. **Model Evaluation:** Evaluate the selected model using the test dataset and calculate ROC-AUC, PR-AUC, Precision, Recall, F1-score, and the confusion matrix.
+With the Python 3.12 backend environment above activated, run the complete
+backend test suite from the project root:
 
-7. **Model Saving:** Save the trained model and preprocessing object for future predictions.
-
-8. **Prediction:** Load the saved model and preprocessing object to classify new transactions.
-
-9. **Web Application:** Use Streamlit to provide a user interface for transaction predictions.
-
-## 7. Initial Model Performance
-
-The initial training experiment compared Logistic Regression and Random Forest using validation PR-AUC.
-
-### Validation Results
-
-| Metric | Logistic Regression | Random Forest |
-|---|---:|---:|
-| PR-AUC | 0.6791 | 0.8071 |
-| Precision | 0.0599 | 0.9062 |
-| Recall | 0.8861 | 0.7342 |
-| F1-score | 0.1122 | 0.8112 |
-
-Random Forest achieved the highest validation PR-AUC and was selected in the initial training experiment.
-
-### Initial Random Forest Test Results
-
-| Metric | Score |
-|---|---:|
-| PR-AUC | 0.8559 |
-| ROC-AUC | 0.9473 |
-| Precision | 0.9500 |
-| Recall | 0.7755 |
-| F1-score | 0.8539 |
-
-### Confusion Matrix
-
-| | Predicted Legitimate | Predicted Fraud |
-|---|---:|---:|
-| Actual Legitimate | 56,860 | 4 |
-| Actual Fraud | 22 | 76 |
-
-The initial Random Forest model correctly identified 76 out of 98 fraudulent transactions in the test dataset.
-
-## 8. Unit 5 – Model Comparison and Hyperparameter Tuning
-
-Unit 5 focuses on comparing multiple machine learning algorithms, performing cross-validation, tuning model hyperparameters, and evaluating the final selected model.
-
-### 8.1 Models Compared
-
-Three classification algorithms were compared:
-
-- Logistic Regression
-- Random Forest
-- XGBoost
-
-### 8.2 5-Fold Cross-Validation
-
-StratifiedKFold was used with 5 splits and shuffling enabled.
-
-ROC-AUC was used as the scoring metric to compare model performance.
-
-**Cross-Validation Results**
-
-| Model | Mean ROC-AUC | Standard Deviation |
-|---|---:|---:|
-| Logistic Regression | 0.9825 | 0.0101 |
-| Random Forest | 0.9525 | 0.0149 |
-| XGBoost | 0.9797 | 0.0090 |
-
-Logistic Regression achieved the highest mean cross-validation ROC-AUC of 0.9825.
-
-Therefore, Logistic Regression was selected as the candidate model for hyperparameter tuning.
-
-### 8.3 Hyperparameter Tuning Using GridSearchCV
-
-GridSearchCV was used to find the best hyperparameter for Logistic Regression.
-
-**Configuration:**
-
-- Model: Logistic Regression
-- Parameter: `C`
-- Values tested: `0.01`, `0.1`, `1`, `10`
-- Cross-validation folds: 5
-- Scoring metric: ROC-AUC
-
-**Best Parameters:**
-
-```python
-{'C': 1}
+```powershell
+python -m pytest -q backend/tests
 ```
 
-- Best Cross-Validation ROC-AUC: 0.9825
+Run the frontend checks from its directory:
 
-### 8.4 Final Unit 5 Test Results
-
-The tuned Logistic Regression model was evaluated using the test dataset.
-
-| Metric | Score |
-|---|---:|
-| ROC-AUC | 0.9721 |
-| PR-AUC | 0.7190 |
-| Precision | 0.0610 |
-| Recall | 0.9184 |
-| F1-score | 0.1144 |
-
-### 8.5 Confusion Matrix
-
-| | Predicted Legitimate | Predicted Fraud |
-|---|---:|---:|
-| Actual Legitimate | 55,478 | 1,386 |
-| Actual Fraud | 8 | 90 |
-
-The tuned Logistic Regression model detected 90 out of 98 fraudulent transactions and missed 8 fraudulent transactions.
-
-However, it also produced 1,386 false positives. This means that many legitimate transactions were incorrectly classified as fraudulent.
-
-**Observation:** Logistic Regression achieved the highest cross-validation ROC-AUC, but its test precision was low. This demonstrates that selecting a model based only on ROC-AUC does not guarantee the best practical fraud detection performance.
-
-The initial Random Forest experiment and Unit 5 experiment are separate training runs. Their results are documented separately.
-
-## 9. Model Artifacts and Reports
-
-The project saves the following files:
-
-- `artifacts/raw.csv` – Processed raw dataset.
-- `artifacts/train.csv` – Training dataset.
-- `artifacts/test.csv` – Testing dataset.
-- `artifacts/preprocessor.pkl` – Saved preprocessing object.
-- `artifacts/model.pkl` – Currently saved Unit 5 tuned Logistic Regression model.
-- `reports/unit5_model_comparison.csv` – Cross-validation comparison results.
-
-## 10. Environment Setup
-
-Create and activate the Conda environment:
-
-```bash
-conda create -n creditcard-ml python=3.12
-conda activate creditcard-ml
+```powershell
+Set-Location frontend
+npm test
+npm run build
 ```
 
-Install the required dependencies:
+The backend API tests cover the current anonymous, temporary-workspace
+architecture; obsolete login/JWT and database-backed workspace expectations
+have been migrated rather than restored in the application.
 
-```bash
-pip install -r requirements.txt
-```
-
-Place the dataset inside the following directory:
-
-```text
-data/creditcard.csv
-```
-
-## 11. Running the Project
-
-### Run the Initial Training Pipeline
-
-```bash
-python -m src.pipeline.train_pipeline
-```
-
-This executes the initial data ingestion, transformation, model training, model selection, and evaluation workflow.
-
-### Run the Unit 5 Training Pipeline
-
-```bash
-python -m src.pipeline.unit5_train_pipeline
-```
-
-This performs:
-
-- Model comparison
-- 5-fold cross-validation
-- Model selection
-- Hyperparameter tuning using GridSearchCV
-- Final test evaluation
-- Model saving
-
-### Run the Streamlit Web Application
-
-```bash
-streamlit run app.py
-```
-
-The Streamlit application provides an interface to enter transaction feature values and view the predicted transaction class and fraud probability.
-
-## 12. Future Improvements
-
-- Improve fraud detection precision.
-- Reduce false positive predictions.
-- Perform decision threshold tuning.
-- Add feature importance visualizations.
-- Add sample transaction selection.
-- Improve the Streamlit dashboard with additional performance charts.
-- Add prediction history and downloadable reports.
-
-## 13. Conclusion
-
-This project demonstrates an end-to-end Machine Learning workflow for credit card fraud detection.
-
-It includes data ingestion, preprocessing, model training, model comparison, cross-validation, hyperparameter tuning, evaluation, and prediction.
-
-The Unit 5 experiment compared Logistic Regression, Random Forest, and XGBoost. Logistic Regression achieved the highest mean cross-validation ROC-AUC and was selected for hyperparameter tuning.
-
-The evaluation also highlights the importance of considering multiple performance metrics when building fraud detection systems, especially when working with highly imbalanced datasets.
+The original Streamlit app and training pipeline files remain in the
+repository, separate from the anonymous web application's temporary
+workspaces.

@@ -1,359 +1,327 @@
-
+import csv
+import io
 import logging
-import math
+import secrets
+import threading
+from pathlib import Path
 
-from flask import Blueprint, jsonify, request
-from flask_jwt_extended import get_jwt_identity, jwt_required
+import numpy as np
+import pandas as pd
+from flask import Blueprint, current_app, g, jsonify, request, send_file
 
-from backend.app.database.extensions import db
-from backend.app.models.prediction import Prediction
-from backend.app.models.user import User
+from backend.app.core.config import Config
 from backend.app.services.fraud_detection.prediction_service import (
     FraudPredictionService,
+)
+from backend.app.services.workspace_store import (
+    WorkspaceLimitError,
+    workspace_store,
 )
 
 
 logger = logging.getLogger(__name__)
-
 fraud_bp = Blueprint("fraud", __name__)
-
-FEATURES = [
-    "Time",
-    *[f"V{i}" for i in range(1, 29)],
-    "Amount",
-]
-
-MAX_BATCH_SIZE = 500
-MAX_HISTORY_PER_PAGE = 100
-MODEL_NAME = "FraudShield Supervised Model"
-
-prediction_service = None
+IDENTIFIER_NAMES = {
+    "id",
+    "transactionid",
+    "transaction_id",
+    "transaction id",
+}
+MAX_CSV_BYTES = 20 * 1024 * 1024
+MAX_CSV_ROWS = 50_000
+_service = None
+_service_lock = threading.Lock()
 
 
 def get_prediction_service():
-    global prediction_service
+    global _service
+    if _service is None:
+        with _service_lock:
+            if _service is None:
+                _service = FraudPredictionService()
+    return _service
 
-    if prediction_service is None:
-        prediction_service = FraudPredictionService()
 
-    return prediction_service
+def error_response(message, status_code):
+    return jsonify({"success": False, "message": message}), status_code
 
 
-def get_active_user():
+def _validate_headers(contents, features):
     try:
-        user_id = int(get_jwt_identity())
-    except (TypeError, ValueError):
-        return None, (
-            jsonify({"error": "Invalid authentication identity."}),
-            401,
-        )
+        text = contents.decode("utf-8-sig")
+        header = next(csv.reader(io.StringIO(text), strict=True), None)
+    except (UnicodeDecodeError, csv.Error):
+        raise ValueError("CSV must be valid UTF-8 with a readable header.")
+    if not header:
+        raise ValueError("CSV file is empty.")
 
-    user = db.session.get(User, user_id)
+    headers = [value.strip() for value in header]
+    if any(not value for value in headers):
+        raise ValueError("CSV contains an empty column name.")
+    if len(headers) != len(set(headers)):
+        raise ValueError("CSV contains duplicate column names.")
 
-    if not user or not user.is_active:
-        return None, (
-            jsonify({"error": "User account is unavailable."}),
-            401,
-        )
-
-    return user, None
-
-
-def validate_transaction(data, index=None):
-    if not isinstance(data, dict):
-        return None, {
-            "error": "Each transaction must be a JSON object."
-        }
-
-    missing = [feature for feature in FEATURES if feature not in data]
-    extra = [feature for feature in data if feature not in FEATURES]
-
+    identifiers = [
+        value for value in headers
+        if value.strip().lower() in IDENTIFIER_NAMES
+    ]
+    allowed = set(features) | {"Class"} | set(identifiers)
+    missing = [feature for feature in features if feature not in headers]
+    extra = [header for header in headers if header not in allowed]
+    if len(identifiers) > 1:
+        extra.extend(identifiers[1:])
     if missing or extra:
-        error = {
-            "error": "Invalid transaction features.",
-            "missing_features": missing,
-            "extra_features": extra,
-        }
-
-        if index is not None:
-            error["transaction_index"] = index
-
-        return None, error
-
-    transaction = {}
-
-    for feature in FEATURES:
-        value = data[feature]
-
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            error = {
-                "error": f"{feature} must be a numeric value."
-            }
-
-            if index is not None:
-                error["transaction_index"] = index
-
-            return None, error
-
-        if not math.isfinite(value):
-            error = {
-                "error": f"{feature} must be finite."
-            }
-
-            if index is not None:
-                error["transaction_index"] = index
-
-            return None, error
-
-        transaction[feature] = float(value)
-
-    return transaction, None
+        parts = []
+        if missing:
+            parts.append("missing required features: " + ", ".join(missing))
+        if extra:
+            parts.append("unsupported columns: " + ", ".join(extra))
+        raise ValueError("; ".join(parts))
+    return identifiers[0] if identifiers else None
 
 
-def check_json_request():
-    if not request.is_json:
-        return jsonify({
-            "error": "Content-Type must be application/json."
-        }), 415
+def _parse_csv(contents):
+    features_schema = get_prediction_service().feature_columns
+    identifier_column = _validate_headers(contents, features_schema)
+    try:
+        dataframe = pd.read_csv(io.BytesIO(contents), encoding="utf-8-sig")
+    except (
+        pd.errors.ParserError,
+        pd.errors.EmptyDataError,
+        UnicodeDecodeError,
+    ) as exc:
+        raise ValueError("CSV is invalid or malformed.") from exc
 
-    return None
+    dataframe.columns = [str(column).strip() for column in dataframe.columns]
+    if dataframe.empty:
+        raise ValueError("CSV must contain at least one transaction.")
+    if len(dataframe) > MAX_CSV_ROWS:
+        raise ValueError(
+            f"CSV exceeds the {MAX_CSV_ROWS:,}-transaction limit."
+        )
+
+    identifiers = dataframe[identifier_column].tolist() if identifier_column else None
+    features = dataframe[features_schema].copy()
+    for column in features_schema:
+        numeric = pd.to_numeric(features[column], errors="coerce")
+        invalid = numeric.isna() | ~np.isfinite(numeric.to_numpy(dtype=float))
+        if invalid.any():
+            row_numbers = (np.flatnonzero(invalid.to_numpy())[:5] + 2).tolist()
+            reason = "missing or non-numeric" if numeric.isna().any() else "non-finite"
+            raise ValueError(
+                f"{column} contains {reason} values at CSV row(s): "
+                + ", ".join(str(row) for row in row_numbers)
+            )
+        features[column] = numeric.astype(float)
+
+    return features, identifiers
 
 
-def create_prediction_record(user_id, transaction, result):
-    predicted_class = result.get("prediction")
-    probability = result.get("fraud_probability")
+def _record_run(results, identifiers=None, sample_actual_class=None):
+    stored = []
+    for index, result in enumerate(results, start=1):
+        transaction_id = None
+        if identifiers is not None:
+            candidate = identifiers[index - 1]
+            if candidate is not None and not pd.isna(candidate):
+                transaction_id = str(candidate)[:200]
+        stored.append({
+            "transaction_number": transaction_id or index,
+            "prediction": "Fraud" if result["prediction"] == 1 else "Genuine",
+            "fraud_probability": float(result["fraud_probability"]),
+            "risk_classification": result.get("risk_category"),
+            "anomaly_score": float(result["anomaly_score"]),
+            "recommendation": result.get("recommendation"),
+        })
 
-    if (
-        isinstance(predicted_class, bool)
-        or predicted_class not in (0, 1)
-    ):
-        raise ValueError("Invalid prediction class returned by model.")
-
-    if (
-        isinstance(probability, bool)
-        or not isinstance(probability, (int, float))
-        or not math.isfinite(probability)
-        or not 0 <= probability <= 1
-    ):
-        raise ValueError("Invalid fraud probability returned by model.")
-
-    return Prediction(
-        user_id=user_id,
-        prediction_type="supervised",
-        model_name=MODEL_NAME,
-        predicted_class=int(predicted_class),
-        fraud_probability=float(probability),
-        input_metadata=transaction,
-        result_metadata={
-            "result": result.get("result")
+    total = len(stored)
+    fraud_count = sum(item["prediction"] == "Fraud" for item in stored)
+    run_id = secrets.token_hex(16)
+    run = {
+        "run_id": run_id,
+        "created_at": pd.Timestamp.now(tz="UTC").isoformat(),
+        "summary": {
+            "total_transactions": total,
+            "genuine_transactions": total - fraud_count,
+            "fraudulent_transactions": fraud_count,
+            "fraud_percentage": fraud_count / total * 100 if total else 0.0,
         },
-    )
+        "results": stored,
+    }
+    if sample_actual_class is not None:
+        run["sample_actual_class"] = int(sample_actual_class)
+    workspace_store.put(g.workspace, "runs", run_id, run)
+    return run
+
+
+@fraud_bp.post("/fraud/predict/csv")
+def predict_fraud_csv():
+    uploaded_file = request.files.get("file")
+    if uploaded_file is None:
+        return error_response("Choose a CSV file to analyze.", 400)
+    if not uploaded_file.filename:
+        return error_response("The uploaded CSV must have a filename.", 400)
+    if Path(uploaded_file.filename).suffix.lower() != ".csv":
+        return error_response("Only CSV files are supported.", 415)
+
+    contents = uploaded_file.read(MAX_CSV_BYTES + 1)
+    if len(contents) > MAX_CSV_BYTES:
+        return error_response("CSV exceeds the 20 MB upload limit.", 413)
+    if not contents:
+        return error_response("Uploaded CSV is empty.", 400)
+
+    try:
+        features, identifiers = _parse_csv(contents)
+    except ValueError as exc:
+        return error_response(str(exc), 400)
+
+    try:
+        results = get_prediction_service().predict_dataframe(features)
+        run = _record_run(results, identifiers)
+    except WorkspaceLimitError as exc:
+        return error_response(str(exc), 413)
+    except Exception:
+        logger.exception("Temporary fraud prediction failed.")
+        return error_response("Fraud prediction could not be completed.", 500)
+
+    return jsonify({
+        "success": True,
+        "run_id": run["run_id"],
+        "summary": run["summary"],
+        "results": run["results"],
+        "message": (
+            "Predictions completed. Uploaded transaction data was processed "
+            "in memory and discarded."
+        ),
+    }), 200
+
+
+@fraud_bp.post("/fraud/sample")
+def predict_original_sample():
+    data = request.get_json(silent=True) or {}
+    sample_class = data.get("class", 1)
+    if isinstance(sample_class, bool) or sample_class not in (0, 1):
+        return error_response("Sample class must be 0 or 1.", 400)
+
+    path = Path(Config.ORIGINAL_DATASET_PATH)
+    try:
+        sample = None
+        features_schema = get_prediction_service().feature_columns
+        for frame in pd.read_csv(
+            path,
+            usecols=[*features_schema, "Class"],
+            chunksize=5000,
+        ):
+            matches = frame[frame["Class"] == sample_class]
+            if not matches.empty:
+                sample = matches.iloc[0]
+                break
+        if sample is None:
+            return error_response("No matching sample exists in the original dataset.", 404)
+
+        features = pd.DataFrame([sample[features_schema].to_dict()])
+        results = get_prediction_service().predict_dataframe(features)
+        run = _record_run(results, sample_actual_class=int(sample["Class"]))
+    except (FileNotFoundError, pd.errors.ParserError, ValueError):
+        logger.exception("Original dataset sample could not be loaded.")
+        return error_response("A sample from the original dataset is unavailable.", 500)
+    except WorkspaceLimitError as exc:
+        return error_response(str(exc), 413)
+    except Exception:
+        logger.exception("Original dataset sample prediction failed.")
+        return error_response("Sample prediction could not be completed.", 500)
+
+    return jsonify({
+        "success": True,
+        "run_id": run["run_id"],
+        "summary": run["summary"],
+        "results": run["results"],
+        "sample_actual_class": run["sample_actual_class"],
+        "message": "A real transaction from the original dataset was evaluated.",
+    }), 200
 
 
 @fraud_bp.get("/fraud/history")
-@jwt_required()
 def get_prediction_history():
-    user, auth_error = get_active_user()
-
-    if auth_error:
-        return auth_error
-
-    page_value = request.args.get("page", "1")
-    per_page_value = request.args.get("per_page", "10")
-
-    try:
-        page = int(page_value)
-        per_page = int(per_page_value)
-    except (TypeError, ValueError):
-        return jsonify({
-            "error": "Page and per_page must be integers."
-        }), 400
-
-    if page < 1:
-        return jsonify({
-            "error": "Page must be at least 1."
-        }), 400
-
-    if not 1 <= per_page <= MAX_HISTORY_PER_PAGE:
-        return jsonify({
-            "error": (
-                f"per_page must be between 1 and "
-                f"{MAX_HISTORY_PER_PAGE}."
-            )
-        }), 400
-
-    try:
-        query = Prediction.query.filter_by(user_id=user.id)
-
-        total = query.count()
-
-        records = (
-            query
-            .order_by(
-                Prediction.created_at.desc(),
-                Prediction.id.desc(),
-            )
-            .offset((page - 1) * per_page)
-            .limit(per_page)
-            .all()
-        )
-
-        return jsonify({
-            "status": "success",
-            "data": [record.to_dict() for record in records],
-            "pagination": {
-                "page": page,
-                "per_page": per_page,
-                "total_records": total,
-                "total_pages": (
-                    math.ceil(total / per_page) if total else 0
-                ),
-            },
-        }), 200
-
-    except Exception:
-        logger.exception("Prediction history retrieval failed.")
-
-        return jsonify({
-            "error": "Prediction history could not be retrieved."
-        }), 500
+    runs = list(g.workspace.data["runs"].values())
+    results = [
+        {
+            "id": run["run_id"],
+            "prediction_type": "temporary_batch",
+            "predicted_class": (
+                1 if run["summary"]["fraudulent_transactions"] else 0
+            ),
+            "fraud_probability": (
+                run["summary"]["fraud_percentage"] / 100
+            ),
+            "risk_category": "temporary_run",
+            "created_at": run["created_at"],
+        }
+        for run in runs
+    ]
+    return jsonify({
+        "success": True,
+        "data": results[-100:][::-1],
+        "pagination": {"page": 1, "per_page": 100, "total_records": len(results)},
+    }), 200
 
 
-@fraud_bp.post("/fraud/predict")
-@jwt_required()
-def predict_fraud():
-
-    json_error = check_json_request()
-
-    if json_error:
-        return json_error
-
-    data = request.get_json(silent=True)
-
-    transaction, error = validate_transaction(data)
-
-    if error:
-        return jsonify(error), 400
-
-    user, auth_error = get_active_user()
-
-    if auth_error:
-        return auth_error
-
-    try:
-        result = get_prediction_service().predict(transaction)
-
-        prediction = create_prediction_record(
-            user.id,
-            transaction,
-            result,
-        )
-
-        db.session.add(prediction)
-        db.session.commit()
-
-        return jsonify({
-            "status": "success",
-            "data": result,
-            "history_id": prediction.id,
-        }), 200
-
-    except Exception:
-        db.session.rollback()
-        logger.exception("Fraud prediction or history saving failed.")
-
-        return jsonify({
-            "error": "Fraud prediction could not be completed."
-        }), 500
+@fraud_bp.get("/fraud/history/export")
+def export_prediction_history():
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "transaction_number",
+        "prediction",
+        "fraud_probability",
+        "risk_classification",
+        "anomaly_score",
+    ])
+    for run in g.workspace.data["runs"].values():
+        for item in run["results"]:
+            writer.writerow([
+                item["transaction_number"],
+                item["prediction"],
+                item["fraud_probability"],
+                item["risk_classification"],
+                item["anomaly_score"],
+            ])
+    return send_file(
+        io.BytesIO(output.getvalue().encode("utf-8")),
+        mimetype="text/csv",
+        as_attachment=True,
+        download_name="fraudshield_session_predictions.csv",
+    )
 
 
-@fraud_bp.post("/fraud/predict/batch")
-@jwt_required()
-def predict_fraud_batch():
+@fraud_bp.get("/fraud/runs/<run_id>/download")
+def download_prediction_report(run_id):
+    run = g.workspace.data["runs"].get(run_id)
+    if not run:
+        return error_response("Prediction report not found in this workspace.", 404)
 
-    json_error = check_json_request()
-
-    if json_error:
-        return json_error
-
-    data = request.get_json(silent=True)
-
-    if not isinstance(data, dict):
-        return jsonify({
-            "error": "Request body must be a JSON object."
-        }), 400
-
-    if set(data.keys()) != {"transactions"}:
-        return jsonify({
-            "error": "Request must contain only the transactions field."
-        }), 400
-
-    transactions = data["transactions"]
-
-    if not isinstance(transactions, list):
-        return jsonify({
-            "error": "Transactions must be a list."
-        }), 400
-
-    if not transactions:
-        return jsonify({
-            "error": "At least one transaction is required."
-        }), 400
-
-    if len(transactions) > MAX_BATCH_SIZE:
-        return jsonify({
-            "error": (
-                f"Batch size cannot exceed {MAX_BATCH_SIZE} transactions."
-            )
-        }), 400
-
-    validated_transactions = []
-
-    for index, item in enumerate(transactions):
-        transaction, error = validate_transaction(item, index)
-
-        if error:
-            return jsonify(error), 400
-
-        validated_transactions.append(transaction)
-
-    user, auth_error = get_active_user()
-
-    if auth_error:
-        return auth_error
-
-    try:
-        service = get_prediction_service()
-
-        results = []
-        records = []
-
-        for transaction in validated_transactions:
-            result = service.predict(transaction)
-
-            record = create_prediction_record(
-                user.id,
-                transaction,
-                result,
-            )
-
-            results.append(result)
-            records.append(record)
-
-        db.session.add_all(records)
-        db.session.commit()
-
-        return jsonify({
-            "status": "success",
-            "count": len(results),
-            "data": results,
-            "history_ids": [record.id for record in records],
-        }), 200
-
-    except Exception:
-        db.session.rollback()
-        logger.exception("Batch fraud prediction or history saving failed.")
-
-        return jsonify({
-            "error": "Fraud prediction could not be completed."
-        }), 500
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "transaction_number",
+        "prediction",
+        "fraud_probability",
+        "risk_classification",
+        "anomaly_score",
+        "recommendation",
+    ])
+    for item in run["results"]:
+        writer.writerow([
+            item["transaction_number"],
+            item["prediction"],
+            item["fraud_probability"],
+            item["risk_classification"],
+            item["anomaly_score"],
+            item["recommendation"],
+        ])
+    return send_file(
+        io.BytesIO(output.getvalue().encode("utf-8")),
+        mimetype="text/csv",
+        as_attachment=True,
+        download_name="fraudshield_prediction_report.csv",
+    )

@@ -158,6 +158,75 @@ def test_chart_data_contains_all_four_chart_types(tmp_path):
     assert "correlation_matrix" in result
 
 
+def test_target_distribution_is_added_for_recognized_binary_target(tmp_path):
+    file_path = tmp_path / "fraud.csv"
+
+    pd.DataFrame({
+        "Amount": [10, 20, 30, 40],
+        "Class": [0, 1, 0, 1],
+    }).to_csv(file_path, index=False)
+
+    analysis = DatasetAnalysisService.analyze_csv(file_path)
+    chart_data = DatasetAnalysisService.generate_chart_data(file_path)
+
+    assert "recommendations" in analysis
+    assert analysis["recommendations"]
+    assert chart_data["target_distribution"]["column"] == "Class"
+    assert chart_data["target_distribution"]["categories"] == [
+        {"label": "0", "count": 2},
+        {"label": "1", "count": 2},
+    ]
+
+
+def test_selected_classification_target_is_used_for_distribution(tmp_path):
+    file_path = tmp_path / "custom_target.csv"
+    pd.DataFrame({
+        "feature": [1, 2, 3, 4],
+        "outcome_group": ["A", "B", "A", "B"],
+    }).to_csv(file_path, index=False)
+
+    chart_data = DatasetAnalysisService.generate_chart_data(
+        file_path,
+        target_column="outcome_group",
+        task_type="classification",
+    )
+
+    assert chart_data["target_distribution"]["column"] == "outcome_group"
+    assert chart_data["target_distribution"]["categories"] == [
+        {"label": "A", "count": 2},
+        {"label": "B", "count": 2},
+    ]
+
+
+def test_regression_target_is_not_rendered_as_class_distribution(tmp_path):
+    file_path = tmp_path / "regression_target.csv"
+    pd.DataFrame({
+        "feature": [1, 2, 3, 4],
+        "class": [10, 20, 30, 40],
+    }).to_csv(file_path, index=False)
+
+    chart_data = DatasetAnalysisService.generate_chart_data(
+        file_path,
+        target_column="class",
+        task_type="regression",
+    )
+
+    assert chart_data["target_distribution"] is None
+
+
+def test_unrecognized_multi_level_target_is_not_inferred(tmp_path):
+    file_path = tmp_path / "categories.csv"
+
+    pd.DataFrame({
+        "Region": ["North", "South", "East", "West"],
+        "Category": ["A", "B", "C", "D"],
+    }).to_csv(file_path, index=False)
+
+    chart_data = DatasetAnalysisService.generate_chart_data(file_path)
+
+    assert chart_data["target_distribution"] is None
+
+
 def test_chart_missing_values_are_correct(tmp_path):
     file_path = tmp_path / "missing_charts.csv"
 

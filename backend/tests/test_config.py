@@ -8,33 +8,31 @@ from backend.app.core.config import Config, get_int
 def test_default_configuration():
     assert Config.APP_NAME == "FraudShield AI"
     assert Config.API_PREFIX == "/api/v1"
-    assert Config.MAX_CONTENT_LENGTH == 100 * 1024 * 1024
+    assert Config.MAX_CONTENT_LENGTH == 22 * 1024 * 1024
     assert Config.validate() is True
 
 
-def test_production_rejects_missing_secrets(monkeypatch):
+def test_production_requires_an_exact_frontend_origin(monkeypatch):
     monkeypatch.setattr(Config, "ENVIRONMENT", "production")
-    monkeypatch.setattr(Config, "SECRET_KEY", "")
-    monkeypatch.setattr(Config, "JWT_SECRET_KEY", "")
+    monkeypatch.setattr(Config, "CORS_ORIGINS", [])
+    monkeypatch.setattr(Config, "DEBUG", False)
 
-    with pytest.raises(ValueError, match="SECRET_KEY"):
+    with pytest.raises(ValueError, match="CORS_ORIGINS"):
         Config.validate()
 
 
-def test_production_rejects_identical_secrets(monkeypatch):
+def test_production_rejects_wildcard_cors(monkeypatch):
     monkeypatch.setattr(Config, "ENVIRONMENT", "production")
-    monkeypatch.setattr(Config, "SECRET_KEY", "same-secret")
-    monkeypatch.setattr(Config, "JWT_SECRET_KEY", "same-secret")
+    monkeypatch.setattr(Config, "CORS_ORIGINS", ["*"])
     monkeypatch.setattr(Config, "DEBUG", False)
 
-    with pytest.raises(ValueError, match="must be different"):
+    with pytest.raises(ValueError, match="CORS_ORIGINS"):
         Config.validate()
 
 
 def test_production_rejects_debug_mode(monkeypatch):
     monkeypatch.setattr(Config, "ENVIRONMENT", "production")
-    monkeypatch.setattr(Config, "SECRET_KEY", "secret-one")
-    monkeypatch.setattr(Config, "JWT_SECRET_KEY", "secret-two")
+    monkeypatch.setattr(Config, "CORS_ORIGINS", ["https://fraudshield.onrender.com"])
     monkeypatch.setattr(Config, "DEBUG", True)
 
     with pytest.raises(ValueError, match="DEBUG"):

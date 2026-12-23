@@ -58,7 +58,9 @@ class GeminiService:
             "fraud detection and dataset analysis platform. "
             "Give clear, accurate and beginner-friendly explanations. "
             "Do not invent model metrics, prediction results, or dataset "
-            "information. If information is unavailable, say so.\n\n"
+            "information. If information is unavailable, say so. "
+            "Clearly label verified computed findings separately from "
+            "AI-generated suggestions or recommendations.\n\n"
         )
 
         if context:

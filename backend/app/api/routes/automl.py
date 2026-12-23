@@ -1,351 +1,230 @@
+import io
+import json
+import logging
+import secrets
+from datetime import datetime, timezone
 
-from pathlib import Path
+import joblib
+import pandas as pd
+from flask import Blueprint, g, jsonify, request, send_file
 
-from flask import Blueprint, current_app, jsonify, request, send_file
-from flask_jwt_extended import get_jwt_identity, jwt_required
-from sqlalchemy.exc import IntegrityError
-
-from backend.app.database.extensions import db
-from backend.app.models import AutoMLModel, Dataset, User
 from backend.app.services.automl.training_service import AutoMLTrainingService
-from backend.app.api.routes.datasets import inspect_csv
+from backend.app.services.workspace_store import (
+    WorkspaceLimitError,
+    workspace_store,
+)
 
 
+logger = logging.getLogger(__name__)
 automl_bp = Blueprint("automl", __name__)
+MAX_DATASET_BYTES = 20 * 1024 * 1024
 
 
 def error_response(message, status_code):
-    return jsonify({
-        "success": False,
-        "message": message,
-    }), status_code
+    return jsonify({"success": False, "message": message}), status_code
 
 
-def get_active_user():
-    identity = get_jwt_identity()
-
-    try:
-        user_id = int(identity)
-    except (TypeError, ValueError):
-        return None, error_response(
-            "Invalid authentication identity.",
-            401,
-        )
-
-    user = db.session.get(User, user_id)
-
-    if not user or not user.is_active:
-        return None, error_response(
-            "User account is unavailable.",
-            401,
-        )
-
-    return user, None
+def _public_model(model):
+    return {
+        key: value
+        for key, value in model.items()
+        if key != "artifact_bytes"
+    }
 
 
-def get_owned_model(model_id, user_id):
-    return AutoMLModel.query.filter_by(
-        id=model_id,
-        owner_id=user_id,
-    ).first()
-
-
-def get_artifact_path(model):
-    filename = model.artifact_filename
-
-    if (
-        not isinstance(filename, str)
-        or not filename.endswith(".joblib")
-        or Path(filename).name != filename
-    ):
-        return None
-
-    expected_prefix = (
-        f"automl_user_{model.owner_id}_"
-        f"dataset_{model.dataset_id}_"
-    )
-
-    if not filename.startswith(expected_prefix):
-        return None
-
-    return Path(current_app.config["MODEL_FOLDER"]) / filename
+def _get_model(model_id):
+    return g.workspace.data["models"].get(str(model_id))
 
 
 @automl_bp.post("/automl/train")
-@jwt_required()
 def train_automl_model():
-    user, error = get_active_user()
+    dataset_id_value = request.form.get("dataset_id", "")
+    target_column = request.form.get("target_column", "")
+    task_type = request.form.get("task_type", "")
+    uploaded_file = request.files.get("file")
 
-    if error:
-        return error
-
-    if not request.is_json:
-        return error_response("A JSON request body is required.", 400)
-
-    data = request.get_json(silent=True)
-
-    if not isinstance(data, dict):
-        return error_response("Invalid JSON request body.", 400)
-
-    allowed_fields = {
-        "dataset_id",
-        "target_column",
-        "task_type",
-    }
-
-    if set(data.keys()) != allowed_fields:
-        return error_response(
-            "Provide exactly dataset_id, target_column and task_type.",
-            400,
-        )
-
-    dataset_id = data["dataset_id"]
-    target_column = data["target_column"]
-    task_type = data["task_type"]
-
-    if (
-        isinstance(dataset_id, bool)
-        or not isinstance(dataset_id, int)
-        or dataset_id <= 0
-    ):
-        return error_response("Invalid dataset_id.", 400)
-
-    if (
-        not isinstance(target_column, str)
-        or not target_column.strip()
-    ):
-        return error_response("A valid target_column is required.", 400)
-
+    try:
+        dataset_id = int(dataset_id_value)
+    except (TypeError, ValueError):
+        return error_response("A valid dataset_id is required.", 400)
+    if dataset_id <= 0:
+        return error_response("A valid dataset_id is required.", 400)
+    if not target_column.strip():
+        return error_response("A target column is required.", 400)
     if task_type not in {"classification", "regression"}:
         return error_response(
             "Task type must be classification or regression.",
             400,
         )
-
-    dataset = Dataset.query.filter_by(
-        id=dataset_id,
-        owner_id=user.id,
-    ).first()
-
-    if not dataset:
-        return error_response("Dataset not found.", 404)
-
-    if dataset.file_format.lower() != "csv":
-        return error_response("Only CSV datasets are supported.", 415)
-
-    if dataset.status in {"deleted", "failed"}:
+    if uploaded_file is None:
         return error_response(
-            "This dataset is not available for training.",
-            409,
+            "Re-select the analyzed CSV to train a temporary model.",
+            400,
         )
 
-    stored_filename = dataset.stored_filename
+    dataset = g.workspace.data["datasets"].get(str(dataset_id))
+    if not dataset:
+        return error_response("Dataset not found in this temporary workspace.", 404)
 
-    if (
-        not isinstance(stored_filename, str)
-        or Path(stored_filename).name != stored_filename
+    contents = uploaded_file.read(MAX_DATASET_BYTES + 1)
+    if len(contents) > MAX_DATASET_BYTES:
+        return error_response("CSV exceeds the 20 MB upload limit.", 413)
+    try:
+        dataframe = pd.read_csv(io.BytesIO(contents), encoding="utf-8-sig")
+    except (
+        pd.errors.ParserError,
+        pd.errors.EmptyDataError,
+        UnicodeDecodeError,
     ):
-        return error_response("Dataset file is unavailable.", 404)
-
-    stored_path = (
-        Path(current_app.config["UPLOAD_FOLDER"])
-        / stored_filename
-    )
-
-    if not stored_path.is_file():
-        return error_response("Dataset file is unavailable.", 404)
-
-    artifact_path = None
+        return error_response("CSV is invalid or malformed.", 400)
+    if (
+        len(dataframe) != dataset["row_count"]
+        or len(dataframe.columns) != dataset["column_count"]
+        or list(map(str, dataframe.columns))
+        != dataset["preview"]["columns"]
+    ):
+        return error_response(
+            "The selected CSV does not match the analyzed dataset schema.",
+            409,
+        )
 
     try:
-        actual_rows, actual_columns = inspect_csv(stored_path)
-
-        if (
-            actual_rows != dataset.row_count
-            or actual_columns != dataset.column_count
-        ):
-            return error_response(
-                "Dataset metadata does not match the stored file.",
-                409,
-            )
-
         result = AutoMLTrainingService.train(
-            file_path=stored_path,
+            file_path=dataframe,
             target_column=target_column,
             task_type=task_type,
-            owner_id=user.id,
-            dataset_id=dataset.id,
+            dataset_id=dataset_id,
+            persist_artifact=False,
         )
+        artifact_bytes = result.pop("artifact_bytes")
+        if not isinstance(artifact_bytes, bytes) or not artifact_bytes:
+            raise ValueError("AutoML did not return an in-memory model artifact.")
 
-        artifact_filename = result["artifact_filename"]
-
-        if (
-            not isinstance(artifact_filename, str)
-            or Path(artifact_filename).name != artifact_filename
-            or not artifact_filename.endswith(".joblib")
-            or not artifact_filename.startswith(
-                f"automl_user_{user.id}_dataset_{dataset.id}_"
-            )
-        ):
-            raise ValueError("Training service returned an invalid artifact name.")
-
-        artifact_path = (
-            Path(current_app.config["MODEL_FOLDER"])
-            / artifact_filename
-        )
-
-        if not artifact_path.is_file():
-            raise FileNotFoundError("Trained model artifact was not created.")
-
-        stored_metrics = {
-            "test_metrics": result["metrics"],
-            "comparison": result["comparison"],
-            "training_rows": result["training_rows"],
-            "validation_rows": result["validation_rows"],
-            "testing_rows": result["testing_rows"],
-            "feature_count": result["feature_count"],
+        models = g.workspace.data["models"]
+        model_id = max((int(value) for value in models), default=0) + 1
+        model = {
+            "id": model_id,
+            "dataset_id": dataset_id,
+            "model_name": result["model_name"],
+            "algorithm": result["algorithm"],
+            "task_type": result["task_type"],
+            "target_column": result["target_column"],
+            "status": "completed",
+            "metrics": {
+                "test_metrics": result["metrics"],
+                "comparison": result["comparison"],
+                "training_rows": result["training_rows"],
+                "validation_rows": result["validation_rows"],
+                "testing_rows": result["testing_rows"],
+                "feature_count": result["feature_count"],
+            },
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "artifact_bytes": artifact_bytes,
         }
-
-        model = AutoMLModel(
-            owner_id=user.id,
-            dataset_id=dataset.id,
-            model_name=result["model_name"],
-            algorithm=result["algorithm"],
-            task_type=result["task_type"],
-            target_column=result["target_column"],
-            artifact_filename=artifact_filename,
-            status="completed",
-            metrics=stored_metrics,
+        record_size = len(artifact_bytes) + len(json.dumps(
+            _public_model(model),
+            ensure_ascii=True,
+        ).encode("utf-8"))
+        workspace_store.put(
+            g.workspace,
+            "models",
+            model_id,
+            model,
+            size_bytes=record_size,
         )
 
-        dataset.target_column = target_column
-        dataset.task_type = task_type
-
-        db.session.add(model)
-        db.session.commit()
-
-        return jsonify({
-            "success": True,
-            "message": "AutoML training completed successfully.",
-            "model": model.to_dict(),
-        }), 201
-
+        dataset["target_column"] = target_column
+        dataset["task_type"] = task_type
+        workspace_store.put(
+            g.workspace,
+            "datasets",
+            dataset_id,
+            dataset,
+        )
+    except WorkspaceLimitError as exc:
+        return error_response(str(exc), 413)
     except ValueError as exc:
-        db.session.rollback()
-
-        if artifact_path:
-            artifact_path.unlink(missing_ok=True)
-
         return error_response(str(exc), 400)
-
-    except FileNotFoundError:
-        db.session.rollback()
-
-        if artifact_path:
-            artifact_path.unlink(missing_ok=True)
-
-        return error_response("Required dataset or model file is unavailable.", 404)
-
-    except IntegrityError:
-        db.session.rollback()
-
-        if artifact_path:
-            artifact_path.unlink(missing_ok=True)
-
-        return error_response(
-            "Model could not be registered.",
-            409,
-        )
-
     except Exception:
-        db.session.rollback()
-
-        if artifact_path:
-            artifact_path.unlink(missing_ok=True)
-
-        current_app.logger.exception("AutoML training API failed.")
-
-        return error_response(
-            "AutoML training failed.",
-            500,
-        )
-
-
-@automl_bp.get("/automl/models")
-@jwt_required()
-def list_automl_models():
-    user, error = get_active_user()
-
-    if error:
-        return error
-
-    models = (
-        AutoMLModel.query
-        .filter_by(owner_id=user.id)
-        .order_by(AutoMLModel.created_at.desc())
-        .all()
-    )
+        logger.exception("Temporary AutoML training failed.")
+        return error_response("AutoML training failed.", 500)
 
     return jsonify({
         "success": True,
+        "message": "Model trained in temporary memory; no model file was saved.",
+        "model": _public_model(model),
+    }), 201
+
+
+@automl_bp.get("/automl/models")
+def list_automl_models():
+    models = sorted(
+        g.workspace.data["models"].values(),
+        key=lambda item: item["created_at"],
+        reverse=True,
+    )
+    return jsonify({
+        "success": True,
         "count": len(models),
-        "models": [model.to_dict() for model in models],
+        "models": [_public_model(model) for model in models],
     }), 200
 
 
 @automl_bp.get("/automl/models/<int:model_id>/evaluate")
-@jwt_required()
 def evaluate_automl_model(model_id):
-    user, error = get_active_user()
-
-    if error:
-        return error
-
-    model = get_owned_model(model_id, user.id)
-
+    model = _get_model(model_id)
     if not model:
-        return error_response("Model not found.", 404)
-
-    if model.status != "completed" or not model.metrics:
-        return error_response(
-            "Model evaluation results are unavailable.",
-            409,
-        )
-
+        return error_response("Model not found in this temporary workspace.", 404)
     return jsonify({
         "success": True,
-        "model_id": model.id,
-        "algorithm": model.algorithm,
-        "task_type": model.task_type,
-        "target_column": model.target_column,
-        "evaluation": model.metrics,
+        "model_id": model_id,
+        "algorithm": model["algorithm"],
+        "task_type": model["task_type"],
+        "target_column": model["target_column"],
+        "evaluation": model["metrics"],
     }), 200
 
 
-@automl_bp.get("/automl/models/<int:model_id>/download")
-@jwt_required()
-def download_automl_model(model_id):
-    user, error = get_active_user()
-
-    if error:
-        return error
-
-    model = get_owned_model(model_id, user.id)
-
+@automl_bp.post("/automl/models/<int:model_id>/predict")
+def predict_automl_model(model_id):
+    model = _get_model(model_id)
     if not model:
-        return error_response("Model not found.", 404)
+        return error_response("Model not found in this temporary workspace.", 404)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or set(data) != {"features"}:
+        return error_response("Provide exactly one features object.", 400)
+    features = data["features"]
+    if not isinstance(features, dict) or not features:
+        return error_response("features must be a non-empty JSON object.", 400)
 
-    if model.status != "completed":
-        return error_response("Model is not ready for download.", 409)
+    try:
+        pipeline = joblib.load(io.BytesIO(model["artifact_bytes"]))
+        frame = pd.DataFrame([features])
+        prediction = pipeline.predict(frame)
+        response = {
+            "success": True,
+            "model_id": model_id,
+            "prediction": prediction.tolist()[0],
+        }
+        if hasattr(pipeline, "predict_proba"):
+            probabilities = pipeline.predict_proba(frame)
+            response["probabilities"] = probabilities.tolist()[0]
+        return jsonify(response), 200
+    except (ValueError, TypeError, KeyError):
+        return error_response("Feature values do not match the model schema.", 400)
+    except Exception:
+        logger.exception("Temporary AutoML prediction failed.")
+        return error_response("Prediction could not be completed.", 500)
 
-    artifact_path = get_artifact_path(model)
 
-    if not artifact_path or not artifact_path.is_file():
-        return error_response("Model artifact is unavailable.", 404)
-
+@automl_bp.get("/automl/models/<int:model_id>/download")
+def download_automl_model(model_id):
+    model = _get_model(model_id)
+    if not model:
+        return error_response("Model not found in this temporary workspace.", 404)
     return send_file(
-        artifact_path,
+        io.BytesIO(model["artifact_bytes"]),
         as_attachment=True,
-        download_name=f"automl_model_{model.id}.joblib",
+        download_name=f"fraudshield_model_{model_id}.joblib",
         mimetype="application/octet-stream",
     )

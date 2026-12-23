@@ -4,6 +4,7 @@ import math
 import uuid
 from datetime import datetime, timezone
 from html import escape
+from io import BytesIO
 from pathlib import Path
 
 from flask import current_app
@@ -106,12 +107,7 @@ class ReportService:
         return table
 
     @staticmethod
-    def _create_document(title, filename, story):
-        report_folder = Path(current_app.config["REPORT_FOLDER"])
-        report_folder.mkdir(parents=True, exist_ok=True)
-
-        file_path = report_folder / filename
-
+    def _create_document(title, filename, story, in_memory=False):
         styles = ReportService._styles()
 
         story.insert(0, Spacer(1, 8))
@@ -128,8 +124,14 @@ class ReportService:
             styles["BodyText"],
         ))
 
+        output = BytesIO() if in_memory else None
+        if not in_memory:
+            report_folder = Path(current_app.config["REPORT_FOLDER"])
+            report_folder.mkdir(parents=True, exist_ok=True)
+            output = report_folder / filename
+
         document = SimpleDocTemplate(
-            str(file_path),
+            output,
             pagesize=A4,
             rightMargin=18 * mm,
             leftMargin=18 * mm,
@@ -140,7 +142,7 @@ class ReportService:
         )
 
         document.build(story)
-        return filename
+        return output.getvalue() if in_memory else filename
 
     @staticmethod
     def _add_ai_explanation(story, context, include_ai_explanation):
@@ -185,7 +187,11 @@ class ReportService:
             )
 
     @staticmethod
-    def generate_dataset_report(dataset, include_ai_explanation=False):
+    def generate_dataset_report(
+        dataset,
+        include_ai_explanation=False,
+        in_memory=False,
+    ):
         analysis = dataset.analysis_metadata
 
         if not isinstance(analysis, dict):
@@ -302,14 +308,20 @@ class ReportService:
 
         filename = f"report_{uuid.uuid4().hex}.pdf"
 
-        return filename, ReportService._create_document(
+        report = ReportService._create_document(
             f"Dataset Analysis Report - {dataset.original_filename}",
             filename,
             story,
+            in_memory=in_memory,
         )
+        return filename, report
 
     @staticmethod
-    def generate_automl_report(model, include_ai_explanation=False):
+    def generate_automl_report(
+        model,
+        include_ai_explanation=False,
+        in_memory=False,
+    ):
         metrics_data = model.metrics
 
         if not isinstance(metrics_data, dict):
@@ -422,8 +434,80 @@ class ReportService:
 
         filename = f"report_{uuid.uuid4().hex}.pdf"
 
-        return filename, ReportService._create_document(
+        report = ReportService._create_document(
             f"AutoML Evaluation Report - {model.model_name}",
             filename,
             story,
+            in_memory=in_memory,
         )
+        return filename, report
+
+    @staticmethod
+    def generate_fraud_prediction_report(prediction, in_memory=False):
+        styles = ReportService._styles()
+        story = [
+            Paragraph("Prediction Information", styles["SectionHeading"]),
+        ]
+
+        probability = prediction.fraud_probability
+        if ReportService._valid_number(probability):
+            probability = f"{probability:.6f}"
+        else:
+            probability = "Not available"
+
+        anomaly_score = prediction.anomaly_score
+        if ReportService._valid_number(anomaly_score):
+            anomaly_score = f"{anomaly_score:.6f}"
+        else:
+            anomaly_score = "Not available"
+
+        prediction_rows = [
+            ["Property", "Recorded value"],
+            ["Prediction ID", prediction.id],
+            ["Prediction type", prediction.prediction_type],
+            ["Model", prediction.model_name],
+            ["Predicted class", prediction.predicted_class],
+            ["Fraud probability", probability],
+            ["Anomaly score", anomaly_score],
+            ["Risk category", prediction.risk_category],
+            [
+                "Created",
+                prediction.created_at.isoformat()
+                if prediction.created_at else None,
+            ],
+        ]
+        story.append(ReportService._table(
+            [
+                [
+                    ReportService._safe_text(value)
+                    for value in row
+                ]
+                for row in prediction_rows
+            ],
+            [65 * mm, 95 * mm],
+        ))
+
+        metadata = prediction.result_metadata
+        recommendation = (
+            metadata.get("recommendation")
+            if isinstance(metadata, dict)
+            else None
+        )
+        if recommendation:
+            story.append(Paragraph(
+                "Model recommendation",
+                styles["SectionHeading"],
+            ))
+            story.append(Paragraph(
+                ReportService._safe_text(recommendation),
+                styles["BodyText"],
+            ))
+
+        filename = f"report_{uuid.uuid4().hex}.pdf"
+        report = ReportService._create_document(
+            f"Fraud Prediction Report - {prediction.id}",
+            filename,
+            story,
+            in_memory=in_memory,
+        )
+        return filename, report

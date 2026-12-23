@@ -20,7 +20,7 @@ class User(db.Model):
 
     password_hash = db.Column(
         db.String(255),
-        nullable=False,
+        nullable=True,
     )
 
     full_name = db.Column(
@@ -38,6 +38,19 @@ class User(db.Model):
         db.Boolean,
         nullable=False,
         default=True,
+    )
+
+    google_sub = db.Column(
+        db.String(255),
+        unique=True,
+        nullable=True,
+        index=True,
+    )
+
+    auth_provider = db.Column(
+        db.String(30),
+        nullable=False,
+        default="password",
     )
 
     created_at = db.Column(
@@ -72,6 +85,10 @@ class User(db.Model):
             "role IN ('admin', 'user')",
             name="ck_users_valid_role",
         ),
+        db.CheckConstraint(
+            "auth_provider IN ('password', 'google', 'linked')",
+            name="ck_users_valid_auth_provider",
+        ),
     )
 
     def set_password(self, password):
@@ -93,6 +110,7 @@ class User(db.Model):
             "full_name": self.full_name,
             "role": self.role,
             "is_active": self.is_active,
+            "auth_provider": self.auth_provider,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
