@@ -1,80 +1,179 @@
-# FraudShield AI
+# 🛡️ FraudShield AI
+### Intelligent Credit Card Fraud Detection & Analytics
 
-FraudShield AI is an anonymous credit-card fraud analytics application built
-around the repository's original dataset and trained models. The web app uses a
-React, TypeScript, and Vite frontend with a Flask API. It does not require user
-accounts or a database.
+FraudShield AI is a credit card fraud detection and analytics application that combines machine learning with an interactive web interface. It uses **Random Forest** and **Isolation Forest** models to identify potentially fraudulent transactions and provide useful insights through data analysis, visualizations, and reports.
 
-## Privacy and temporary workspaces
+The application features a **React + TypeScript frontend** and a **Flask backend**, with optional Gemini AI Assistant integration.
 
-- The Overview is calculated only from `data/creditcard.csv`. User uploads do
-  not affect its statistics or charts.
-- A browser tab creates an opaque, random 256-bit workspace key. It isolates
-  temporary datasets, predictions, AutoML artifacts, reports, and AI Assistant
-  conversation state; it is not an account or login credential.
-- Uploaded files are processed in memory or a request-scoped temporary
-  directory and are not saved as durable uploads or transaction records.
-- Temporary server state expires after 30 minutes of inactivity and no later
-  than 12 hours after creation. Users can also select **Clear session**.
-- Closing or navigating away from the browser tab sends a best-effort cleanup
-  request; the server-side expiry remains the fallback if the browser cannot
-  deliver it.
-- Workspace state is held in backend process memory. It is lost on a backend
-  restart or redeploy, and cannot be shared across backend instances. Configure
-  Render for exactly one backend instance and one Gunicorn worker initially.
-- Browser-only session state, including the workspace key and assistant
-  conversation, is cleared when the browser tab session ends. AutoML source
-  files are held only in browser memory and must be uploaded again after a
-  reload.
+---
 
-The workspace key is a high-entropy namespace selector, not authentication.
-Anyone who obtains a key could access that temporary workspace, so do not share
-workspace URLs or browser storage. HTTPS and exact-origin CORS should be used
-in production.
+## ✨ Key Features
 
-## Dataset and model
+- **Fraud Detection:** Analyze transaction data using existing machine learning models.
+- **Dataset Analysis:** Explore transaction patterns, statistics, and visualizations.
+- **AutoML:** Train and evaluate models using uploaded datasets.
+- **AI Assistant:** Get explanations and assistance through optional Gemini integration.
+- **Reports:** Generate and download analysis and prediction reports.
+- **Temporary Workspaces:** Work with isolated datasets and results without creating an account.
+- **Privacy-Focused Design:** Uploaded data and workspace information are temporary.
 
-The original dataset has the feature columns `Time`, `V1`–`V28`, and `Amount`,
-plus the `Class` label. `Time` is elapsed seconds, and `V1`–`V28` are
-anonymized PCA components; they are not ordinary transaction fields. Fraud
-Detection therefore prioritizes CSV batch prediction and only offers sample
-transactions drawn from the original dataset.
+## 🧰 Technology Stack
 
-The application uses the existing supervised scikit-learn pipeline and
-Isolation Forest artifacts; it does not retrain or replace them. Keep
-`artifacts/model.pkl`, `artifacts/isolation_forest.pkl`, and
-`artifacts/isolation_forest_metadata.json` in the backend deployment build
-context. The readiness endpoint reports whether those artifacts and the
-original dataset are present.
+| Category | Technologies |
+|---|---|
+| Frontend | React, TypeScript, Vite |
+| Styling | Tailwind CSS |
+| Backend | Python, Flask |
+| Machine Learning | Scikit-learn, Random Forest, Isolation Forest |
+| Data Processing | Pandas, NumPy |
+| AI Integration | Google Gemini API (optional) |
+| Deployment | Docker, Docker Compose |
+| Testing | Pytest, Vitest |
 
-## Run locally with Docker Compose
+## 🔐 Privacy & Temporary Workspaces
 
-Compose provides the required local defaults; no environment file is needed
-unless you want the optional Gemini integration. If configured, set
-`GEMINI_API_KEY` in an ignored local `.env` file. Do not overwrite an existing
-`.env` file.
+FraudShield AI uses an anonymous, temporary workspace architecture.
 
-```powershell
+- No user registration or login is required.
+- Each browser tab receives a random 256-bit workspace key.
+- The key isolates temporary datasets, predictions, AutoML artifacts, reports, and AI Assistant conversation state.
+- Uploaded files are processed in memory or request-scoped temporary storage rather than retained as permanent uploads.
+- Workspace data expires after 30 minutes of inactivity and no later than 12 hours after creation.
+- Users can manually clear their session.
+- Closing or navigating away from a tab triggers best-effort cleanup. Server-side expiry is the fallback.
+- Workspace state is stored in backend process memory and is lost after a restart or redeployment.
+
+**Important deployment limitation:** The current workspace implementation is process-local. Initially, use exactly one backend instance and one Gunicorn worker. Do not enable autoscaling or multiple backend instances without introducing shared workspace storage.
+
+The workspace key is not an authentication credential. Anyone who obtains it may access that temporary workspace. Use HTTPS and exact-origin CORS in production.
+
+## 📊 Dataset & Machine Learning Models
+
+The application uses the original credit card transaction dataset.
+
+**Dataset features:**
+- `Time` – Seconds elapsed between the first transaction and the transaction.
+- `V1` to `V28` – Anonymized PCA-transformed features.
+- `Amount` – Transaction amount.
+- `Class` – Target label indicating legitimate or fraudulent transactions.
+
+The existing supervised scikit-learn pipeline and Isolation Forest artifacts are used by the application. The main Fraud Detection feature prioritizes CSV batch prediction and sample transactions from the original dataset.
+
+**Required files:**
+
+```text
+data/
+└── creditcard.csv
+
+artifacts/
+├── model.pkl
+├── isolation_forest.pkl
+└── isolation_forest_metadata.json
+```
+
+These dataset and model files are excluded from GitHub through `.gitignore`. They must be supplied separately when building a deployment image.
+
+The readiness endpoint checks whether the required dataset and model artifacts are available.
+
+## 🏗️ Project Architecture
+
+```text
+                 User / Browser
+                       |
+                       v
+             React + TypeScript
+                  Frontend
+                       |
+                       v
+                  Flask API
+                       |
+          +------------+------------+
+          |            |            |
+          v            v            v
+     Fraud Models  Dataset      AI Assistant
+     Random Forest Analysis      (Optional)
+     Isolation
+       Forest
+          |
+          v
+    Predictions & Reports
+          |
+          v
+   Temporary Workspace
+```
+
+## 🚀 Run Locally with Docker
+
+### Prerequisites
+
+- Docker Desktop
+- Git
+- Windows, Linux, or macOS
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/jayachandu2005/Credit-Card-Fraud-Detection.git
+cd Credit-Card-Fraud-Detection
+```
+
+### 2. Prepare the dataset and model files
+
+Place the original dataset and trained model artifacts in the locations described in the Dataset & Machine Learning Models section.
+
+These files are not included in the GitHub repository.
+
+### 3. Start the application
+
+From the project root:
+
+```bash
 docker compose up --build -d
+```
+
+Check the running services:
+
+```bash
 docker compose ps
 ```
 
-The frontend is available at `http://localhost:5173`; the API health endpoint
-is `http://localhost:5000/api/v1/health/ready`. Docker Compose binds both
-services to loopback. PostgreSQL is not started or required.
+### 4. Open the application
 
-For local frontend development, set `VITE_API_URL=/api/v1` in
-`frontend/.env` and run:
+| Service | URL |
+|---|---|
+| Frontend | http://localhost:5173 |
+| Backend API | http://localhost:5000 |
+| API Readiness | http://localhost:5000/api/v1/health/ready |
 
-```powershell
-Set-Location frontend
+Docker Compose binds the services to loopback. PostgreSQL is not required or started by the current anonymous application.
+
+### Optional Gemini AI Integration
+
+To enable the optional AI Assistant, configure `GEMINI_API_KEY` in an ignored local `.env` file.
+
+Do not commit `.env` or share your API key.
+
+## 💻 Development Setup
+
+### Frontend
+
+Set the frontend API URL in `frontend/.env`:
+
+```env
+VITE_API_URL=/api/v1
+```
+
+Install dependencies and start the development server:
+
+```bash
+cd frontend
 npm ci
 npm run dev
 ```
 
-For local backend development, use Python 3.12 and the pinned requirements
-used by the Docker image. With `uv` installed, create and populate an isolated
-environment from the project root:
+### Backend
+
+The Docker image uses Python 3.12. For local development, create an isolated environment from the project root:
 
 ```powershell
 uv venv --python 3.12 backend\.venv
@@ -82,61 +181,105 @@ uv pip install --python backend\.venv\Scripts\python.exe -r backend\requirements
 .\backend\.venv\Scripts\Activate.ps1
 ```
 
-Then run the Flask API from the project root:
+Configure the frontend origin:
 
 ```powershell
 $env:CORS_ORIGINS = "http://localhost:5173"
+```
+
+Start the Flask API:
+
+```powershell
 python -m backend.wsgi
 ```
 
-Backend settings and their defaults are listed in `.env.example` and
-`backend/.env.example`. Optional Gemini integration requires `GEMINI_API_KEY`;
-leave it empty to disable that external integration. Never commit API keys or
-other secrets.
+Backend configuration defaults are documented in `.env.example` and `backend/.env.example`.
 
-## Deploy to Render
+## 🐳 Docker Services
 
-### Required build assets
+The project includes Docker configuration for running the frontend and backend together.
 
-The Docker build must contain `data/creditcard.csv` and
-`artifacts/model.pkl`, `artifacts/isolation_forest.pkl`, and
-`artifacts/isolation_forest_metadata.json`. The current `.gitignore` excludes
-both `data/` and `artifacts/`, so verify that your Render build source actually
-provides these files. The original CSV is 150,828,752 bytes, above GitHub's
-regular 100 MB per-file limit; use a Render-compatible asset delivery method
-(and verify the files are present in the built service). Do not assume files
-present only in a local working copy will be available to Render.
+Useful commands:
 
-Recommended: keep immutable, versioned dataset/model assets in a private
-object-storage bucket. Render supports Docker BuildKit secret mounts; use a
-read-only secret file to fetch the pinned objects during the build and verify
-their SHA-256 checksums before including them in the image. Add the exact
-secret filename to `.dockerignore` (Render also copies secret files into the
-build context), mount it only for the download instruction, and never pass
-credentials as Docker build arguments or copy the secret into the image. This
-repository does not yet contain the bucket fetcher or its secret
-configuration, so the asset-delivery step must be completed before a Git-based
-Render deploy can pass readiness. See [Render's Docker secrets guidance](https://render.com/docs/docker-secrets).
+```bash
+# Build and start
+docker compose up --build -d
 
-Deploy two Render services. Do not enable autoscaling or add a second API
-instance while workspace state is process-local.
+# View running containers
+docker compose ps
 
-### 1. Flask API web service
+# View application logs
+docker compose logs -f
 
-- **Runtime:** Docker
-- **Root directory:** repository root
-- **Dockerfile path:** `./Dockerfile`
-- **Health check path:** `/api/v1/health/ready`
-- **Instances:** one
-- **Workers:** one (the Dockerfile starts Gunicorn with one worker and four
-  threads)
-- **Build command:** handled by the Dockerfile
-- **Start command:** handled by the Dockerfile:
-  `gunicorn --bind 0.0.0.0:${PORT:-5000} --workers 1 --threads 4 --timeout 120 backend.wsgi:app`
+# Stop the application
+docker compose down
+```
 
-Set these environment variables on the API service:
+## 🧪 Testing
+
+### Backend tests
+
+From the project root, with the Python 3.12 environment activated:
+
+```bash
+python -m pytest -q backend/tests
+```
+
+### Frontend tests
+
+From the frontend directory:
+
+```bash
+npm test
+```
+
+### Frontend production build
+
+```bash
+npm run build
+```
+
+The backend tests cover the anonymous temporary-workspace architecture and related API functionality. Legacy authentication and database-backed workspace expectations have been migrated rather than restored in the current application.
+
+## ☁️ Render Deployment
+
+The repository contains Docker and frontend configurations for a possible Render deployment. However, a live production deployment has not yet been completed or verified.
+
+### Required deployment assets
+
+The Docker build requires:
 
 ```text
+data/creditcard.csv
+artifacts/model.pkl
+artifacts/isolation_forest.pkl
+artifacts/isolation_forest_metadata.json
+```
+
+The original CSV is approximately 143.8 MiB, exceeding GitHub's regular 100 MB per-file limit. The dataset and model artifacts are therefore excluded from GitHub.
+
+A separate asset-delivery mechanism is required before a Git-based Render deployment can pass the readiness check.
+
+A recommended approach is private object storage with versioned assets, BuildKit secret mounts for read-only access, and SHA-256 verification. Never include storage credentials in Docker build arguments or the final image.
+
+See [Render Docker Secrets Documentation](https://render.com/docs/docker-secrets).
+
+### API Web Service
+
+| Setting | Value |
+|---|---|
+| Runtime | Docker |
+| Root Directory | Repository root |
+| Dockerfile | `./Dockerfile` |
+| Health Check | `/api/v1/health/ready` |
+| Instances | 1 |
+| Gunicorn Workers | 1 |
+
+The Dockerfile handles the build and start commands. The current Gunicorn configuration uses one worker and four threads.
+
+Configure these environment variables:
+
+```env
 FLASK_ENV=production
 DEBUG=false
 CORS_ORIGINS=https://<your-frontend-service>.onrender.com
@@ -150,48 +293,104 @@ WORKSPACE_MAX_BYTES_MB=32
 WORKSPACE_TOTAL_BYTES_MB=256
 ```
 
-Set `GEMINI_API_KEY` only if the optional AI integration is enabled. Do not set
-`DATABASE_URL`; the application does not need hosted PostgreSQL. Render
-restarts and redeployments clear all in-memory workspaces.
+Set `GEMINI_API_KEY` only if the optional AI integration is enabled. A hosted `DATABASE_URL` is not required by the current anonymous application.
 
-### 2. Frontend Static Site
+### Frontend Static Site
 
-- **Root directory:** `frontend`
-- **Build command:** `npm ci && npm run build`
-- **Publish directory:** `dist`
-- **Environment variable at build time:**
-  `VITE_API_URL=https://<your-api-service>.onrender.com/api/v1`
+| Setting | Value |
+|---|---|
+| Root Directory | `frontend` |
+| Build Command | `npm ci && npm run build` |
+| Publish Directory | `dist` |
 
-After creating the frontend, update the API service's `CORS_ORIGINS` to the
-frontend's exact HTTPS origin (no path or trailing slash), then redeploy the
-API. Set the frontend API URL to the API service's HTTPS URL before building.
-Static-site client-side routes are rewritten to `index.html` by
-`frontend/public/_redirects`.
+Set the frontend build-time variable:
 
-Render deployment instructions describe configuration only; no live Render
-deployment or production URL has been tested.
-
-## Checks
-
-With the Python 3.12 backend environment above activated, run the complete
-backend test suite from the project root:
-
-```powershell
-python -m pytest -q backend/tests
+```env
+VITE_API_URL=https://<your-api-service>.onrender.com/api/v1
 ```
 
-Run the frontend checks from its directory:
+After creating the frontend service, configure `CORS_ORIGINS` on the API service to match the frontend's exact HTTPS origin.
 
-```powershell
-Set-Location frontend
-npm test
-npm run build
+The frontend includes a rewrite configuration for client-side routes.
+
+**Deployment note:** Render configuration is documented here, but no live Render production URL has been tested.
+
+## 📁 Repository Structure
+
+```text
+Credit-Card-Fraud-Detection/
+│
+├── backend/
+│   ├── app/
+│   │   ├── api/
+│   │   ├── core/
+│   │   ├── database/
+│   │   ├── models/
+│   │   └── services/
+│   ├── migrations/
+│   ├── tests/
+│   └── wsgi.py
+│
+├── frontend/
+│   ├── public/
+│   └── src/
+│
+├── docs/
+│   └── screenshots/
+│
+├── scripts/
+├── src/
+├── Dockerfile
+├── docker-compose.yml
+├── .dockerignore
+├── .env.example
+├── .gitignore
+├── README.md
+└── requirements.txt
 ```
 
-The backend API tests cover the current anonymous, temporary-workspace
-architecture; obsolete login/JWT and database-backed workspace expectations
-have been migrated rather than restored in the application.
+The repository also retains the original Streamlit application and training pipeline files separately from the current anonymous web application.
 
-The original Streamlit app and training pipeline files remain in the
-repository, separate from the anonymous web application's temporary
-workspaces.
+## 📸 Application Screenshots
+
+## Application Screenshots
+
+### Dashboard
+![FraudShield AI Dashboard](docs/screenshots/premium-dashboard.png)
+
+### Dataset Analyzer
+![Dataset Analyzer](docs/screenshots/premium-datasets.png)
+
+### Fraud Detection
+![Fraud Detection](docs/screenshots/premium-fraud.png)
+
+### AutoML
+![AutoML](docs/screenshots/premium-automl.png)
+
+### AI Assistant
+![AI Assistant](docs/screenshots/premium-assistant.png)
+
+### Reports
+![Reports](docs/screenshots/premium-reports.png)
+## 🔒 Security Notes
+
+- Never commit `.env`, API keys, passwords, or private credentials.
+- Do not upload private datasets or trained model artifacts to a public repository.
+- Use HTTPS for production services.
+- Configure CORS with the exact frontend origin.
+- Keep workspace URLs and workspace keys private.
+- Use secure, private storage for deployment assets.
+
+---
+
+## 👨‍💻 Author
+
+**G. Jaya Chandu**
+
+GitHub: [@jayachandu2005](https://github.com/jayachandu2005)
+
+Project Repository: [Credit Card Fraud Detection](https://github.com/jayachandu2005/Credit-Card-Fraud-Detection)
+
+---
+
+*FraudShield AI – Making transaction analysis smarter through machine learning.*
