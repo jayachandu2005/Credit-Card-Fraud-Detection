@@ -1,21 +1,35 @@
 #!/bin/sh
 set -eu
 
-mkdir -p /app/data /root/.kaggle
+mkdir -p /app/data
 
 if [ ! -s /app/data/creditcard.csv ]; then
-    echo "Downloading the Kaggle credit card fraud dataset..."
+    echo "Extracting the credit card fraud dataset..."
 
-    : "${KAGGLE_USERNAME:?KAGGLE_USERNAME is required}"
-    : "${KAGGLE_KEY:?KAGGLE_KEY is required}"
+    test -s /app/data/creditcard.zip
 
-    python -c 'import json, os; p="/root/.kaggle/kaggle.json"; json.dump({"username":os.environ["KAGGLE_USERNAME"],"key":os.environ["KAGGLE_KEY"]},open(p,"w"))'
+    python - <<'PY'
+import zipfile
+import shutil
 
-    chmod 600 /root/.kaggle/kaggle.json
+archive = "/app/data/creditcard.zip"
+destination = "/app/data/creditcard.csv"
 
-    kaggle datasets download -d mlg-ulb/creditcardfraud -p /app/data --unzip
+with zipfile.ZipFile(archive, "r") as z:
+    matches = [
+        name for name in z.namelist()
+        if name.rsplit("/", 1)[-1] == "creditcard.csv"
+    ]
 
-    rm -f /root/.kaggle/kaggle.json
+    if len(matches) != 1:
+        raise RuntimeError("Expected exactly one creditcard.csv in ZIP")
+
+    with z.open(matches[0]) as source:
+        with open(destination, "wb") as target:
+            shutil.copyfileobj(source, target)
+
+print("Dataset extraction completed.")
+PY
 fi
 
 test -s /app/data/creditcard.csv

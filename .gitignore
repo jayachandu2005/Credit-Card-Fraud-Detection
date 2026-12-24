@@ -66,3 +66,9 @@ artifacts_empty_file_backup
 test_fraud.csv
 
 *.tsbuildinfo
+
+!data/
+!data/creditcard.zip
+
+data/*
+!data/creditcard.zip
